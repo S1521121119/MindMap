@@ -1,0 +1,459 @@
+//! 樹資料模型（規格 §2.2、§3）：arena 加遞增的 `NodeId`，脫離的節點不回收。
+
+use std::collections::HashMap;
+use std::fmt;
+
+/// 執行期間的節點身分。arena 只增不減，所以永遠不會被重複使用。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct NodeId(u32);
+
+/// 看不見的虛擬樹根。
+pub const ROOT: NodeId = NodeId(0);
+
+/// 永久 ID：128 位元，以 32 個小寫十六進位字元表示（§2.2）。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Uid(u128);
+
+impl Uid {
+    pub fn random() -> Self {
+        Uid(uuid::Uuid::new_v4().as_u128())
+    }
+
+    /// 只接受剛好 32 個小寫十六進位字元。
+    pub fn parse(text: &str) -> Option<Uid> {
+        let valid = text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !valid {
+            return None;
+        }
+        u128::from_str_radix(text, 16).ok().map(Uid)
+    }
+}
+
+impl fmt::Display for Uid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:032x}", self.0)
+    }
+}
+
+/// 名稱不合法的原因（§3.2）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NameError {
+    Empty,
+    Pipe,
+}
+
+/// 換行（CRLF、LF、CR 各算一個）換成一個空白，再 trim。
+pub fn normalize_name(text: &str) -> String {
+    let unified = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+    unified.trim().to_string()
+}
+
+/// 正規化後驗證：不可空白、不可含 `|`。
+pub fn validate_name(text: &str) -> Result<String, NameError> {
+    let name = normalize_name(text);
+    if name.is_empty() {
+        Err(NameError::Empty)
+    } else if name.contains('|') {
+        Err(NameError::Pipe)
+    } else {
+        Ok(name)
+    }
+}
+
+/// 一棵子樹的獨立快照，用來複製（貼上、拖曳複製、剪貼簿）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Subtree {
+    pub name: String,
+    pub uid: Option<Uid>,
+    pub children: Vec<Subtree>,
+}
+
+#[derive(Clone, Debug)]
+struct Node {
+    uid: Option<Uid>,
+    name: String,
+    parent: Option<NodeId>,
+    children: Vec<NodeId>,
+    by_name: HashMap<String, NodeId>,
+}
+
+/// 有序、同層名稱唯一（區分大小寫）的森林。
+#[derive(Clone, Debug)]
+pub struct Tree {
+    nodes: Vec<Node>,
+}
+
+impl Default for Tree {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Tree {
+    pub fn new() -> Self {
+        Tree {
+            nodes: vec![Node {
+                uid: None,
+                name: String::new(),
+                parent: None,
+                children: Vec::new(),
+                by_name: HashMap::new(),
+            }],
+        }
+    }
+
+    fn node(&self, id: NodeId) -> &Node {
+        &self.nodes[id.0 as usize]
+    }
+
+    fn node_mut(&mut self, id: NodeId) -> &mut Node {
+        &mut self.nodes[id.0 as usize]
+    }
+
+    // ---- 讀取 ----
+
+    pub fn name(&self, id: NodeId) -> &str {
+        &self.node(id).name
+    }
+
+    pub fn uid(&self, id: NodeId) -> Option<Uid> {
+        self.node(id).uid
+    }
+
+    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
+        self.node(id).parent
+    }
+
+    pub fn children(&self, id: NodeId) -> &[NodeId] {
+        &self.node(id).children
+    }
+
+    pub fn child_by_name(&self, parent: NodeId, name: &str) -> Option<NodeId> {
+        self.node(parent).by_name.get(name).copied()
+    }
+
+    pub fn has_children(&self, id: NodeId) -> bool {
+        !self.node(id).children.is_empty()
+    }
+
+    /// 樹根為 0，第一層為 1。脫離的節點以它所在的片段計算。
+    pub fn depth(&self, id: NodeId) -> usize {
+        let mut depth = 0;
+        let mut cur = id;
+        while let Some(p) = self.parent(cur) {
+            depth += 1;
+            cur = p;
+        }
+        if cur == ROOT { depth } else { depth + 1 }
+    }
+
+    /// 在兄弟間的位置（1 起算）；樹根與脫離節點為 0。
+    pub fn sibling_number(&self, id: NodeId) -> usize {
+        match self.parent(id) {
+            Some(p) => self.children(p).iter().position(|&c| c == id).map_or(0, |i| i + 1),
+            None => 0,
+        }
+    }
+
+    pub fn is_detached(&self, id: NodeId) -> bool {
+        id != ROOT && self.parent(id).is_none()
+    }
+
+    /// 沿父節點往上走得到樹根（樹根本身不算「在樹裡」的節點）。
+    pub fn contains(&self, id: NodeId) -> bool {
+        if id == ROOT || id.0 as usize >= self.nodes.len() {
+            return false;
+        }
+        let mut cur = id;
+        while let Some(p) = self.parent(cur) {
+            if p == ROOT {
+                return true;
+            }
+            cur = p;
+        }
+        false
+    }
+
+    /// 沿父節點往上找；自己不算。
+    pub fn is_descendant_of(&self, id: NodeId, ancestor: NodeId) -> bool {
+        let mut cur = self.parent(id);
+        while let Some(p) = cur {
+            if p == ancestor {
+                return true;
+            }
+            cur = self.parent(p);
+        }
+        false
+    }
+
+    /// 從第一層到自己，不含樹根。
+    pub fn full_path(&self, id: NodeId) -> Vec<NodeId> {
+        let mut path = Vec::new();
+        let mut cur = id;
+        while cur != ROOT {
+            path.push(cur);
+            match self.parent(cur) {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        path.reverse();
+        path
+    }
+
+    pub fn path_names(&self, id: NodeId) -> Vec<&str> {
+        self.full_path(id).into_iter().map(|n| self.name(n)).collect()
+    }
+
+    /// 前序走訪，不含自己。
+    pub fn descendants(&self, id: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut stack: Vec<NodeId> = self.children(id).iter().rev().copied().collect();
+        while let Some(n) = stack.pop() {
+            out.push(n);
+            stack.extend(self.children(n).iter().rev());
+        }
+        out
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.children(ROOT).is_empty()
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.descendants(ROOT).len()
+    }
+
+    pub fn leaves(&self) -> Vec<NodeId> {
+        self.descendants(ROOT).into_iter().filter(|&n| !self.has_children(n)).collect()
+    }
+
+    /// 所有葉節點深度的最大值；空樹為 0。
+    pub fn height(&self) -> usize {
+        fn walk(tree: &Tree, id: NodeId, depth: usize) -> usize {
+            tree.children(id).iter().map(|&c| walk(tree, c, depth + 1)).max().unwrap_or(depth)
+        }
+        walk(self, ROOT, 0)
+    }
+
+    // ---- 名稱 ----
+
+    pub fn unique_child_name(&self, parent: NodeId, base: &str) -> String {
+        if self.child_by_name(parent, base).is_none() {
+            return base.to_string();
+        }
+        (2..)
+            .map(|i| format!("{base} - {i}"))
+            .find(|candidate| self.child_by_name(parent, candidate).is_none())
+            .unwrap_or_default()
+    }
+
+    // ---- 結構原語 ----
+
+    /// 建立一個脫離的新節點。
+    pub fn new_node(&mut self, name: String, uid: Uid) -> NodeId {
+        let id = NodeId(self.nodes.len() as u32);
+        self.nodes.push(Node {
+            uid: Some(uid),
+            name,
+            parent: None,
+            children: Vec::new(),
+            by_name: HashMap::new(),
+        });
+        id
+    }
+
+    /// 有同名子節點就回傳它，否則加在最後面。不驗證名稱（讀檔用）。
+    pub fn get_or_add_child(&mut self, parent: NodeId, name: &str) -> NodeId {
+        if let Some(existing) = self.child_by_name(parent, name) {
+            return existing;
+        }
+        let id = self.new_node(name.to_string(), Uid::random());
+        let end = self.children(parent).len();
+        self.attach_at(parent, end, id);
+        id
+    }
+
+    /// 從第一層逐層 `get_or_add_child`；先檢查整條路徑再動樹。
+    pub fn add_path<S: AsRef<str>>(&mut self, names: &[S]) -> Option<NodeId> {
+        if names.is_empty() {
+            return None;
+        }
+        if names.iter().any(|n| n.as_ref().trim().is_empty() || n.as_ref().contains('|')) {
+            return None;
+        }
+        let mut cur = ROOT;
+        for name in names {
+            cur = self.get_or_add_child(cur, name.as_ref());
+        }
+        Some(cur)
+    }
+
+    /// 從父節點移除；節點與子孫保留，只是脫離。
+    pub fn detach(&mut self, id: NodeId) {
+        assert!(id != ROOT, "樹根不能 detach");
+        let Some(parent) = self.parent(id) else { return };
+        let name = self.name(id).to_string();
+        let p = self.node_mut(parent);
+        p.children.retain(|&c| c != id);
+        p.by_name.remove(&name);
+        self.node_mut(id).parent = None;
+    }
+
+    /// 把脫離的節點原封不動接回去，位置夾到頭或尾。
+    pub fn attach_at(&mut self, parent: NodeId, position: usize, id: NodeId) {
+        assert!(self.is_detached(id), "只能接回脫離的節點");
+        assert!(id != parent && !self.is_descendant_of(parent, id), "不能接到自己底下");
+        let name = self.name(id).to_string();
+        assert!(self.child_by_name(parent, &name).is_none(), "同層名稱重複：{name}");
+        let p = self.node_mut(parent);
+        let at = position.min(p.children.len());
+        p.children.insert(at, id);
+        p.by_name.insert(name, id);
+        self.node_mut(id).parent = Some(parent);
+    }
+
+    pub fn rename_detached(&mut self, id: NodeId, name: String) {
+        assert!(self.is_detached(id));
+        self.node_mut(id).name = name;
+    }
+
+    /// 改接在樹上的節點名稱；呼叫端已確認不重複。
+    pub fn rename(&mut self, id: NodeId, name: String) {
+        let parent = self.parent(id).expect("rename 需要父節點");
+        let old = std::mem::replace(&mut self.node_mut(id).name, name.clone());
+        let p = self.node_mut(parent);
+        p.by_name.remove(&old);
+        p.by_name.insert(name, id);
+    }
+
+    // ---- 子樹快照與複製 ----
+
+    pub fn snapshot(&self, id: NodeId) -> Subtree {
+        Subtree {
+            name: self.name(id).to_string(),
+            uid: self.uid(id),
+            children: self.children(id).iter().map(|&c| self.snapshot(c)).collect(),
+        }
+    }
+
+    /// 把快照複製成新節點，插在 `position`（夾到頭或尾）。每個複本都有新的 uid，
+    /// 回傳新節點與「來源 uid → 複本 uid」的對照。
+    pub fn insert_copy_at(
+        &mut self,
+        parent: NodeId,
+        position: usize,
+        source: &Subtree,
+        new_name: String,
+    ) -> (NodeId, Vec<(Uid, Uid)>) {
+        let mut map = Vec::new();
+        let id = self.build_copy(source, new_name, &mut map);
+        self.attach_at(parent, position, id);
+        (id, map)
+    }
+
+    fn build_copy(&mut self, source: &Subtree, name: String, map: &mut Vec<(Uid, Uid)>) -> NodeId {
+        let uid = Uid::random();
+        if let Some(src) = source.uid {
+            map.push((src, uid));
+        }
+        let id = self.new_node(name, uid);
+        for child in &source.children {
+            // 來源本身同層唯一；剪貼簿第一層之外也一樣，保險起見仍避開同名。
+            let child_name = self.unique_child_name(id, &child.name);
+            let c = self.build_copy(child, child_name, map);
+            let end = self.children(id).len();
+            self.attach_at(id, end, c);
+        }
+        id
+    }
+
+    /// 由第一層快照組出一棵新樹（剪貼簿）：保留 uid，第一層允許同名，所以只用來序列化。
+    pub fn snapshots(&self, ids: &[NodeId]) -> Vec<Subtree> {
+        ids.iter().map(|&id| self.snapshot(id)).collect()
+    }
+
+    /// 由快照建立一棵樹（保留 uid；同層同名的後者改名）。
+    pub fn from_subtrees(roots: &[Subtree]) -> Tree {
+        let mut tree = Tree::new();
+        fn build(tree: &mut Tree, parent: NodeId, s: &Subtree) {
+            let name = tree.unique_child_name(parent, &s.name);
+            let id = tree.new_node(name, s.uid.unwrap_or_else(Uid::random));
+            let end = tree.children(parent).len();
+            tree.attach_at(parent, end, id);
+            for c in &s.children {
+                build(tree, id, c);
+            }
+        }
+        for r in roots {
+            build(&mut tree, ROOT, r);
+        }
+        tree
+    }
+
+    /// 「頂層節點」：祖先也在清單裡的拿掉，保留原順序；也拿掉不在樹裡的與重複的。
+    pub fn top_level(&self, ids: &[NodeId]) -> Vec<NodeId> {
+        let set: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+        let mut seen = std::collections::HashSet::new();
+        ids.iter()
+            .copied()
+            .filter(|&n| self.contains(n))
+            .filter(|&n| !self.full_path(n).iter().rev().skip(1).any(|a| set.contains(a)))
+            .filter(|&n| seen.insert(n))
+            .collect()
+    }
+
+    /// 前序位置（排序用）。
+    pub fn preorder_index(&self) -> HashMap<NodeId, usize> {
+        self.descendants(ROOT).into_iter().enumerate().map(|(i, n)| (n, i)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uid_roundtrip_and_validation() {
+        let u = Uid::random();
+        let s = u.to_string();
+        assert_eq!(s.len(), 32);
+        assert_eq!(Uid::parse(&s), Some(u));
+        assert_eq!(Uid::parse(&s.to_uppercase()), if s.chars().any(|c| c.is_ascii_alphabetic()) { None } else { Some(u) });
+        assert_eq!(Uid::parse("abc"), None);
+    }
+
+    #[test]
+    fn names_normalize_and_validate() {
+        assert_eq!(normalize_name("  A\r\nB\rC\nD  "), "A B C D");
+        assert_eq!(validate_name("  "), Err(NameError::Empty));
+        assert_eq!(validate_name("a|b"), Err(NameError::Pipe));
+        assert_eq!(validate_name(" x "), Ok("x".into()));
+    }
+
+    #[test]
+    fn unique_names_are_case_sensitive() {
+        let mut t = Tree::new();
+        t.add_path(&["X"]);
+        t.add_path(&["X - 2"]);
+        assert_eq!(t.unique_child_name(ROOT, "x"), "x");
+        assert_eq!(t.unique_child_name(ROOT, "X"), "X - 3");
+    }
+
+    #[test]
+    fn add_path_merges_and_detach_keeps_node() {
+        let mut t = Tree::new();
+        let b = t.add_path(&["A", "B"]).unwrap();
+        t.add_path(&["A", "C"]);
+        assert_eq!(t.node_count(), 3);
+        assert!(t.add_path(&["A", "x|y"]).is_none());
+        assert_eq!(t.node_count(), 3);
+        let a = t.parent(b).unwrap();
+        t.detach(a);
+        assert!(!t.contains(b));
+        assert!(t.is_detached(a));
+        t.attach_at(ROOT, 0, a);
+        assert!(t.contains(b));
+        assert_eq!(t.height(), 2);
+    }
+}

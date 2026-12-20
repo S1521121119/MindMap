@@ -1,0 +1,1710 @@
+//! 應用程式外殼與畫布（§8～§10）：把 GPUI 的輸入翻成 `MindMap` 的呼叫，執行檔案與剪貼簿動作。
+
+mod files;
+mod image;
+mod minimap;
+mod menu;
+mod paint;
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gpui_kit::base::input::{InputEditorStyle, InputEvent, Textarea, TextareaState};
+use gpui_kit::*;
+
+use crate::document::{Document, TreeEdited};
+use crate::formats::{csv, native, tree_text};
+use crate::interaction::{MindMap, Nav, PasteMode, PendingCut, Zone};
+use crate::layout::{self, BoxKind, Layout, MovePreview, Rect};
+use crate::tree::{NodeId, ROOT, Subtree, normalize_name};
+use crate::{docs, layout::wrap};
+
+pub use menu::Cmd;
+use paint::{FONT_FAMILY, FONT_PX};
+
+actions!(mind_map, [TabKey, ShiftTabKey, CommitEdit, CancelEdit]);
+
+const CONTEXT: &str = "MindMap";
+const EDIT_CONTEXT: &str = "NodeEdit";
+const EDIT_INPUT: &str = "NodeEdit > Input";
+const DRAG_THRESHOLD: f32 = 2.0;
+/// 圖比視窗大時，可以捲過圖邊緣的距離。
+const PAN_OVERSCROLL: f32 = 48.0;
+const ENSURE_VISIBLE_MARGIN: f32 = 12.0;
+const WHEEL_NOTCH: f32 = 120.0;
+const MENU_BAR_H: f32 = 26.0;
+/// gpui-base 的多行文字框在換行寬度右側保留的空間（input/base/element.rs 的 RIGHT_MARGIN）。
+const TEXTAREA_RIGHT_MARGIN: f32 = 10.0;
+const STATUS_BAR_H: f32 = 24.0;
+
+pub fn run() {
+    let start = std::env::args().nth(1).map(PathBuf::from).filter(|p| p.is_file());
+    gpui_kit::application().run(move |cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys([
+            KeyBinding::new("tab", TabKey, Some(CONTEXT)),
+            KeyBinding::new("shift-tab", ShiftTabKey, Some(CONTEXT)),
+            // 就地編輯框：Enter（不論修飾鍵）一律套用，不插入換行；Tab 視為失去焦點。
+            KeyBinding::new("enter", CommitEdit, Some(EDIT_INPUT)),
+            KeyBinding::new("shift-enter", CommitEdit, Some(EDIT_INPUT)),
+            KeyBinding::new("ctrl-enter", CommitEdit, Some(EDIT_INPUT)),
+            KeyBinding::new("alt-enter", CommitEdit, Some(EDIT_INPUT)),
+            KeyBinding::new("escape", CancelEdit, Some(EDIT_INPUT)),
+            KeyBinding::new("tab", TabKey, Some(EDIT_INPUT)),
+            KeyBinding::new("shift-tab", ShiftTabKey, Some(EDIT_INPUT)),
+        ]);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(800.), px(600.)), cx))),
+            titlebar: Some(TitlebarOptions { title: Some("未命名 - MindMap".into()), ..Default::default() }),
+            ..Default::default()
+        };
+        let start = start.clone();
+        let opened = gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| MapView::new(start, window, cx)));
+        if opened.is_err() {
+            cx.quit();
+        }
+    });
+}
+
+/// 就地編輯的對象。
+#[derive(Clone, Debug)]
+enum EditKind {
+    Rename(NodeId),
+    Insert { parent: NodeId, position: usize },
+    CreateChild { parent: NodeId },
+    Group { group: NodeId, prev_marks: Vec<NodeId> },
+}
+
+struct EditSession {
+    kind: EditKind,
+    input: Entity<TextareaState>,
+    /// 互動模式的警告開著時，失去焦點不算結束。
+    warning_open: bool,
+    _subs: Vec<Subscription>,
+}
+
+/// 拖曳搬移的狀態。
+struct DragState {
+    moving: Vec<NodeId>,
+    held: NodeId,
+    target: Option<NodeId>,
+    zones: Vec<Zone>,
+    active: Option<Zone>,
+    copy: bool,
+    /// 預覽排版與它在原圖座標中的位移。
+    preview: Option<(Rc<Layout>, f32, f32)>,
+}
+
+enum Gesture {
+    None,
+    /// 左鍵按下，還沒超過拖曳門檻。
+    Press { pos: Point<Pixels>, node: Option<NodeId>, ctrl: bool, icon: Option<Icon>, clicks: usize },
+    Drag(DragState),
+    Marquee { start: (f32, f32), current: (f32, f32), base: Vec<NodeId> },
+    Pan { start_mouse: Point<Pixels>, start_origin: (f32, f32), right: bool },
+    RightPress { pos: Point<Pixels>, zoomed: bool },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Icon {
+    Expander(NodeId),
+    Doc(NodeId),
+}
+
+/// 剪貼簿上一次寫入的內容（§12 D7 的替代做法：metadata 沒有時以文字比對）。
+struct LastClip {
+    text: String,
+    native: String,
+}
+
+pub struct MapView {
+    map: MindMap,
+    focus: FocusHandle,
+    /// 圖面原點相對於畫布左上角（不含垂直置中）。
+    origin: (f32, f32),
+    viewport: Bounds<Pixels>,
+    edit: Option<EditSession>,
+    gesture: Gesture,
+    wheel_accum: f32,
+    menu: Option<menu::OpenMenu>,
+    last_clip: Option<LastClip>,
+    needs_layout: bool,
+    line_height: f32,
+    hover_node: bool,
+    /// 下一次放開左鍵時略過（拖曳中按 Esc）。
+    skip_click: bool,
+    /// 雙擊判定：第一下按到的節點。
+    first_click: Option<NodeId>,
+    overlay: Option<files::Overlay>,
+    /// 正在小地圖上按住拖曳。
+    minimap_drag: bool,
+}
+
+impl MapView {
+    fn new(start: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut view = MapView {
+            map: MindMap::new(Document::new_blank()),
+            focus: cx.focus_handle(),
+            origin: (0.0, 0.0),
+            viewport: Bounds::default(),
+            edit: None,
+            gesture: Gesture::None,
+            wheel_accum: 0.0,
+            menu: None,
+            last_clip: None,
+            needs_layout: true,
+            line_height: (FONT_PX * 1.2).ceil(),
+            hover_node: false,
+            skip_click: false,
+            first_click: None,
+            overlay: None,
+            minimap_drag: false,
+        };
+        let entity = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            entity.update(cx, |this, cx| this.request_close(window, cx)).unwrap_or(true)
+        });
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.refresh_docs();
+                this.needs_layout = true;
+                this.check_cut(cx);
+                cx.notify();
+            }
+        })
+        .detach();
+        window.focus(&view.focus, cx);
+        if let Some(path) = start {
+            view.load_path(&path, window, cx);
+        }
+        view.update_title(window);
+        view
+    }
+
+    // ---- 排版與座標 ----
+
+    /// 100% 縮放下的字寬，和畫面繪製用同一個字型。
+    fn text_width(window: &Window, s: &str) -> f32 {
+        let run = TextRun { len: s.len(), font: font(FONT_FAMILY), color: black(), background_color: None, underline: None, strikethrough: None };
+        f32::from(window.text_system().shape_line(SharedString::from(s.to_string()), px(FONT_PX), &[run], None).width)
+    }
+
+    fn relayout(&mut self, window: &mut Window) {
+        self.map.relayout(&mut |s: &str| Self::text_width(window, s), self.line_height);
+        self.needs_layout = false;
+        // 編輯對象不再畫在圖上時中止編輯。
+        if let Some(s) = &self.edit
+            && self.edit_rect(&s.kind).is_none()
+        {
+            self.edit = None;
+        }
+        self.clamp_origin();
+    }
+
+    fn ensure_layout(&mut self, window: &mut Window) {
+        if self.needs_layout {
+            self.relayout(window);
+        }
+    }
+
+    fn view_size(&self) -> (f32, f32) {
+        (f32::from(self.viewport.size.width), f32::from(self.viewport.size.height))
+    }
+
+    /// 垂直置中位移（可視區比圖高時）。
+    fn center_offset(&self) -> f32 {
+        let (_, vh) = self.view_size();
+        let gh = self.map.layout.height;
+        if vh > gh { ((vh - gh) / 2.0).floor() } else { 0.0 }
+    }
+
+    /// 圖面原點在視窗座標中的位置。
+    fn screen_origin(&self) -> Point<Pixels> {
+        point(
+            self.viewport.origin.x + px(self.origin.0),
+            self.viewport.origin.y + px(self.origin.1 + self.center_offset()),
+        )
+    }
+
+    fn to_graph(&self, p: Point<Pixels>) -> (f32, f32) {
+        let o = self.screen_origin();
+        (f32::from(p.x - o.x), f32::from(p.y - o.y))
+    }
+
+    /// 設定目標原點，像捲動區一樣限制在圖面範圍內（以畫面上的位置計算，含垂直置中）：
+    /// 圖比視窗小的方向，整張圖留在視窗內；比視窗大的方向，最多捲到圖的邊緣再多 `PAN_OVERSCROLL`。
+    fn set_origin(&mut self, x: f32, y: f32) {
+        let (vw, vh) = self.view_size();
+        let (gw, gh) = (self.map.layout.width, self.map.layout.height);
+        let clamp = |pos: f32, g: f32, view: f32| {
+            if g <= view { pos.clamp(0.0, view - g) } else { pos.clamp(view - g - PAN_OVERSCROLL, PAN_OVERSCROLL) }
+        };
+        let center = self.center_offset();
+        self.origin = (clamp(x, gw, vw), clamp(y + center, gh, vh) - center);
+    }
+
+    fn clamp_origin(&mut self) {
+        let (x, y) = self.origin;
+        self.set_origin(x, y);
+    }
+
+    /// 捲動到對象方塊完整露出（外擴 12px）。
+    fn ensure_visible_rect(&mut self, r: Rect) {
+        let (vw, vh) = self.view_size();
+        if vw <= 0.0 {
+            return;
+        }
+        let r = r.inflate(ENSURE_VISIBLE_MARGIN);
+        let cy = self.center_offset();
+        let (mut x, mut y) = self.origin;
+        if x + r.x < 0.0 {
+            x = -r.x;
+        } else if x + r.right() > vw {
+            x = (vw - r.right()).max(-r.x);
+        }
+        if y + cy + r.y < 0.0 {
+            y = -r.y - cy;
+        } else if y + cy + r.bottom() > vh {
+            y = (vh - r.bottom() - cy).max(-r.y - cy);
+        }
+        self.set_origin(x, y);
+    }
+
+    fn ensure_selection_visible(&mut self, window: &mut Window) {
+        self.ensure_layout(window);
+        if let Some(r) = self.map.selection().and_then(|s| self.map.layout.box_of(s)).map(|b| b.rect) {
+            self.ensure_visible_rect(r);
+        }
+    }
+
+    // ---- 標題與狀態 ----
+
+    fn update_title(&self, window: &mut Window) {
+        let doc = &self.map.doc;
+        let star = if doc.dirty { " *" } else { "" };
+        window.set_window_title(&format!("{}{star} - MindMap", doc.display_name));
+    }
+
+    fn status_text(&self) -> String {
+        let tree = self.map.doc.tree();
+        let marks = self.map.marks();
+        let sel = if !marks.is_empty() {
+            format!("{} 個節點", marks.len())
+        } else if let Some(s) = self.map.selection() {
+            tree.path_names(s).join(" => ")
+        } else {
+            "（無）".to_string()
+        };
+        format!("節點：{}    層數：{}    選取：{}", tree.node_count(), tree.height(), sel)
+    }
+
+    fn refresh_docs(&mut self) {
+        let dir = self.map.doc.file_path.as_deref().map(docs::docs_dir);
+        let found = docs::scan(dir.as_deref());
+        if found != self.map.docs {
+            self.map.docs = found;
+            self.needs_layout = true;
+        }
+    }
+
+    /// 改樹之後：多選規則、待剪下失效、重排、捲動、標題。
+    fn after_edit(&mut self, e: Option<TreeEdited>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(e) = e {
+            self.edit = None;
+            self.map.on_tree_edited(&e);
+        }
+        self.relayout(window);
+        self.ensure_selection_visible(window);
+        self.update_title(window);
+        cx.notify();
+    }
+
+    /// 選取改變（不改樹）：重排、捲動。
+    fn after_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.relayout(window);
+        self.ensure_selection_visible(window);
+        cx.notify();
+    }
+
+    // ---- 就地編輯（§8.3）----
+
+    /// 編輯中的方塊（被改名的節點或佔位方塊）。
+    fn edit_box(&self, kind: &EditKind) -> Option<&layout::LBox> {
+        let layout = &self.map.layout;
+        match kind {
+            EditKind::Rename(n) | EditKind::Group { group: n, .. } => layout.box_of(*n),
+            EditKind::Insert { .. } | EditKind::CreateChild { .. } => layout.boxes.iter().find(|b| b.kind == BoxKind::Placeholder),
+        }
+    }
+
+    fn edit_rect(&self, kind: &EditKind) -> Option<Rect> {
+        self.edit_box(kind).map(|b| b.rect)
+    }
+
+    fn start_edit(&mut self, kind: EditKind, text: &str, select_all: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.relayout(window);
+        let Some(rect) = self.edit_rect(&kind) else {
+            self.map.placeholder = None;
+            self.relayout(window);
+            cx.notify();
+            return;
+        };
+        self.ensure_visible_rect(rect);
+        let input = cx.new(|cx| {
+            let mut state = TextareaState::new(window, cx).soft_wrap(true);
+            state.set_editor_style(editor_style());
+            state.set_value(text.to_string(), window, cx);
+            if select_all {
+                state.select_all(window, cx);
+            }
+            state
+        });
+        let sub = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => {
+                let value = input.read(cx).value().to_string();
+                if value.contains(['\n', '\r']) {
+                    let fixed = value.replace("\r\n", " ").replace(['\r', '\n'], " ");
+                    input.update(cx, |s, cx| s.set_value(fixed, window, cx));
+                }
+                cx.notify();
+            }
+            InputEvent::Blur => {
+                if this.edit.as_ref().is_some_and(|s| !s.warning_open && s.input == *input) {
+                    let input = input.clone();
+                    cx.defer_in(window, move |this, window, cx| {
+                        if this.edit.as_ref().is_some_and(|s| s.input == input) {
+                            this.commit_edit(false, window, cx);
+                        }
+                    });
+                }
+            }
+            _ => {}
+        });
+        input.update(cx, |s, cx| s.focus(window, cx));
+        self.edit = Some(EditSession { kind, input, warning_open: false, _subs: vec![sub] });
+        cx.notify();
+    }
+
+    /// 套用並關閉編輯框。`interactive` 為按 Enter；回傳 false 表示編輯框仍開著（名稱含 `|`）。
+    fn commit_edit(&mut self, interactive: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(session) = self.edit.take() else { return true };
+        let text = normalize_name(session.input.read(cx).value().as_ref());
+        if text.contains('|') && interactive {
+            let title = match session.kind {
+                EditKind::Insert { .. } => "插入",
+                EditKind::CreateChild { .. } => "建立子節點",
+                EditKind::Rename(_) => "重新命名",
+                EditKind::Group { .. } => "群組",
+            };
+            let input = session.input.clone();
+            self.edit = Some(EditSession { warning_open: true, ..session });
+            self.alert(title, "節點名稱不可含有 '|' 字元。", window, cx, move |this, window, cx| {
+                if let Some(s) = this.edit.as_mut().filter(|s| s.input == input) {
+                    s.warning_open = false;
+                    input.update(cx, |st, cx| {
+                        st.focus(window, cx);
+                        st.select_all(window, cx);
+                    });
+                }
+            });
+            return false;
+        }
+        let valid = !text.is_empty() && !text.contains('|');
+        let doc = &mut self.map.doc;
+        let edited = match &session.kind {
+            _ if !valid => None,
+            EditKind::Insert { parent, position } => doc.insert(*parent, *position, &text),
+            EditKind::CreateChild { parent } => doc.create_child(*parent, &text),
+            EditKind::Rename(n) => doc.rename(*n, &text),
+            EditKind::Group { group, .. } => doc.name_group(*group, &text),
+        };
+        self.map.placeholder = None;
+        let applied = edited.is_some();
+        if !applied && let EditKind::Group { group, prev_marks } = &session.kind {
+            let keep = valid && self.map.doc.tree().name(*group) == text;
+            if !keep && let Some(e) = self.map.doc.cancel_group() {
+                self.map.on_tree_edited(&e);
+                let tree = self.map.doc.tree();
+                let restored: Vec<NodeId> = prev_marks.iter().copied().filter(|&n| tree.contains(n)).collect();
+                self.map.set_marks(restored);
+            }
+        }
+        if let Some(e) = edited {
+            self.map.on_tree_edited(&e);
+        }
+        window.focus(&self.focus, cx);
+        self.relayout(window);
+        self.ensure_selection_visible(window);
+        self.update_title(window);
+        cx.notify();
+        true
+    }
+
+    fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.edit.take() else { return };
+        self.map.placeholder = None;
+        if let EditKind::Group { prev_marks, .. } = session.kind
+            && let Some(e) = self.map.doc.cancel_group()
+        {
+            self.map.on_tree_edited(&e);
+            let tree = self.map.doc.tree();
+            let restored: Vec<NodeId> = prev_marks.into_iter().filter(|&n| tree.contains(n)).collect();
+            self.map.set_marks(restored);
+            self.update_title(window);
+        }
+        window.focus(&self.focus, cx);
+        self.relayout(window);
+        cx.notify();
+    }
+
+    // ---- 對話框 ----
+
+    fn alert(
+        &mut self,
+        title: &str,
+        message: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        self.ask(PromptLevel::Warning, title, message, &["確定"], window, cx, move |this, _, w, cx| then(this, w, cx));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ask(
+        &mut self,
+        level: PromptLevel,
+        title: &str,
+        message: &str,
+        buttons: &[&str],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let buttons: Vec<PromptButton> = buttons
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let label = SharedString::from(b.to_string());
+                if i == 0 {
+                    PromptButton::Ok(label)
+                } else if *b == "取消" || *b == "否" && buttons.len() == 2 {
+                    PromptButton::Cancel(label)
+                } else {
+                    PromptButton::Other(label)
+                }
+            })
+            .collect();
+        let rx = window.prompt(level, title, Some(message), &buttons, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = rx.await.unwrap_or(usize::MAX);
+            let _ = this.update_in(cx, |this, window, cx| then(this, answer, window, cx));
+        })
+        .detach();
+    }
+
+    // ---- 指令 ----
+
+    /// 對象（右鍵選單的 target 或選取節點）。
+    fn subject(&self, target: Option<NodeId>) -> Option<NodeId> {
+        target.or(self.map.selection()).filter(|&n| self.map.doc.tree().contains(n))
+    }
+
+    /// 動作的對象：target 在多選裡就是頂層多選，否則只有 target；沒有 target 時用 EditTargets。
+    fn objects(&self, target: Option<NodeId>) -> Vec<NodeId> {
+        match target {
+            Some(t) if self.map.is_marked(t) => self.map.top_marks(),
+            Some(t) => vec![t],
+            None => self.map.edit_targets(),
+        }
+    }
+
+    pub fn run(&mut self, cmd: Cmd, target: Option<NodeId>, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        // 公開指令前先以非互動模式套用編輯。
+        if !matches!(cmd, Cmd::ToggleMark) {
+            self.commit_edit(false, window, cx);
+        }
+        self.ensure_layout(window);
+        match cmd {
+            Cmd::New => self.confirm_unsaved(window, cx, |this, window, cx| {
+                this.load_document(Document::new_blank(), window, cx);
+            }),
+            Cmd::Open => self.open_dialog(window, cx),
+            Cmd::Save => self.save(false, window, cx, |_, _, _, _| {}),
+            Cmd::SaveAs => self.save(true, window, cx, |_, _, _, _| {}),
+            Cmd::Exit => self.close_window(window, cx),
+            Cmd::Import => self.import(window, cx),
+            Cmd::ExportCsv => self.export_csv(window, cx),
+            Cmd::ExportText => self.export_text(window, cx),
+            Cmd::ExportImage => self.export_image(true, window, cx),
+            Cmd::SaveImage => self.export_image(false, window, cx),
+            Cmd::Undo | Cmd::Redo => {
+                let e = if cmd == Cmd::Undo { self.map.doc.undo() } else { self.map.doc.redo() };
+                if e.is_none() {
+                    self.map.select(self.map.selection());
+                }
+                self.after_edit(e, window, cx);
+            }
+            Cmd::Copy => self.copy(target, false, cx),
+            Cmd::Cut => {
+                self.copy(target, true, cx);
+                self.relayout(window);
+                cx.notify();
+            }
+            Cmd::CopyPath => self.copy_path(target, cx),
+            Cmd::Paste(mode) => self.paste(mode, target, window, cx),
+            Cmd::Delete => self.delete(target, window, cx),
+            Cmd::SelectAll => {
+                self.map.select_all();
+                cx.notify();
+            }
+            Cmd::InsertAfter | Cmd::InsertBefore => {
+                let Some(r) = self.subject(target) else { return };
+                if !self.map.is_drawn(r) {
+                    return;
+                }
+                self.map.select(Some(r));
+                let parent = self.map.doc.tree().parent(r).unwrap_or(ROOT);
+                let n = self.map.doc.tree().sibling_number(r);
+                let position = if cmd == Cmd::InsertAfter { n } else { n - 1 };
+                self.map.placeholder = Some((parent, position));
+                self.start_edit(EditKind::Insert { parent, position }, "", false, window, cx);
+            }
+            Cmd::InsertChild => {
+                let Some(r) = self.subject(target) else { return };
+                if !self.map.is_drawn(r) {
+                    return;
+                }
+                let kids = self.map.doc.tree().children(r).to_vec();
+                if let Some(&last) = kids.last() {
+                    self.map.set_expanded(r, true);
+                    self.map.select(Some(last));
+                    self.map.placeholder = Some((r, kids.len()));
+                    self.start_edit(EditKind::Insert { parent: r, position: kids.len() }, "", false, window, cx);
+                } else {
+                    self.map.select(Some(r));
+                    self.map.placeholder = Some((r, 0));
+                    self.start_edit(EditKind::CreateChild { parent: r }, "", false, window, cx);
+                }
+            }
+            Cmd::Rename => {
+                let Some(r) = self.subject(target) else { return };
+                if self.map.is_drawn(r) {
+                    let name = self.map.doc.tree().name(r).to_string();
+                    self.start_edit(EditKind::Rename(r), &name, true, window, cx);
+                }
+            }
+            Cmd::Group => {
+                let nodes = self.objects(target);
+                let prev_marks = self.map.marks();
+                if let Ok(Some(e)) = self.map.doc.group(&nodes, "New Group") {
+                    let group = e.nodes[0];
+                    self.map.on_tree_edited(&e);
+                    self.map.set_expanded(group, true);
+                    self.map.clear_marks();
+                    self.update_title(window);
+                    self.start_edit(EditKind::Group { group, prev_marks }, "New Group", true, window, cx);
+                }
+            }
+            Cmd::OpenDoc => {
+                if let Some(n) = self.subject(target) {
+                    self.open_doc(n, window, cx);
+                }
+            }
+            Cmd::ExpandAll | Cmd::CollapseAll => {
+                let targets = self.objects(target);
+                self.map.expand_all(&targets, cmd == Cmd::ExpandAll);
+                self.relayout(window);
+                if cmd == Cmd::ExpandAll {
+                    self.ensure_selection_visible(window);
+                }
+                cx.notify();
+            }
+            Cmd::ToggleIndex => {
+                self.map.show_index = !self.map.show_index;
+                self.map.reset_digits();
+                self.relayout(window);
+                cx.notify();
+            }
+            Cmd::ToggleChildCount => {
+                self.map.show_child_count = !self.map.show_child_count;
+                self.relayout(window);
+                cx.notify();
+            }
+            Cmd::ZoomIn | Cmd::ZoomOut => {
+                let z = if cmd == Cmd::ZoomIn { self.map.zoom_in_value() } else { self.map.zoom_out_value() };
+                let c = self.viewport.center();
+                self.zoom_to(z, c, window);
+                cx.notify();
+            }
+            Cmd::ZoomReset => {
+                self.map.zoom_percent = 100.0;
+                self.relayout(window);
+                self.origin = (0.0, 0.0);
+                cx.notify();
+            }
+            Cmd::ZoomFit => {
+                let l = &self.map.layout;
+                let (w, h) = (l.width / l.scale, l.height / l.scale);
+                let (vw, vh) = self.view_size();
+                self.map.zoom_percent = ((vw / w).min(vh / h) * 100.0).floor().clamp(20.0, 500.0);
+                self.relayout(window);
+                self.origin = (0.0, 0.0);
+                cx.notify();
+            }
+            Cmd::ToggleMark => {
+                if let Some(s) = self.map.selection().filter(|&s| self.map.is_drawn(s)) {
+                    self.map.toggle_mark(s);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// 以縮放基準點不動的方式縮放（§9.1）。
+    fn zoom_to(&mut self, percent: f32, anchor: Point<Pixels>, window: &mut Window) {
+        let old_scale = self.map.layout.scale;
+        let old = self.screen_origin();
+        let (gx, gy) = self.to_graph(anchor);
+        let gx = gx.clamp(0.0, self.map.layout.width);
+        let gy = gy.clamp(0.0, self.map.layout.height);
+        self.map.zoom_percent = percent.clamp(20.0, 500.0);
+        self.relayout(window);
+        let ratio = self.map.layout.scale / old_scale;
+        let ax = f32::from(old.x) + gx;
+        let ay = f32::from(old.y) + gy;
+        let new_x = ax - gx * ratio - f32::from(self.viewport.origin.x);
+        let new_y = ay - gy * ratio - f32::from(self.viewport.origin.y) - self.center_offset();
+        self.set_origin(new_x, new_y);
+    }
+
+    // ---- 剪貼簿（§5.4、§8.6）----
+
+    fn docs_dir(&self) -> Option<PathBuf> {
+        self.map.doc.file_path.as_deref().map(docs::docs_dir)
+    }
+
+    fn copy(&mut self, target: Option<NodeId>, cut: bool, cx: &mut Context<Self>) {
+        let nodes = self.objects(target);
+        if nodes.is_empty() {
+            return;
+        }
+        let tree = self.map.doc.tree();
+        let tops = tree.top_level(&nodes);
+        let snaps = tree.snapshots(&tops);
+        let dir = self.docs_dir().map(|d| d.display().to_string());
+        let native_text = native::write_subtrees(&snaps, dir.as_deref());
+        let plain_tree = crate::tree::Tree::from_subtrees(&snaps);
+        let text = csv::write(&plain_tree).unwrap_or_else(|_| tree_text::write(&plain_tree));
+        cx.write_to_clipboard(ClipboardItem::new_string_with_metadata(text.clone(), native_text.clone()));
+        self.last_clip = Some(LastClip { text: text.clone(), native: native_text });
+        self.map.cut = None;
+        if cut {
+            self.map.cut = Some(PendingCut { nodes: tops, clip_text: text });
+            self.map.clear_marks();
+        }
+        cx.notify();
+    }
+
+    fn copy_path(&mut self, target: Option<NodeId>, cx: &mut Context<Self>) {
+        let nodes = match target {
+            Some(t) if self.map.is_marked(t) => self.map.marks(),
+            Some(t) => vec![t],
+            None if !self.map.marks().is_empty() => self.map.marks(),
+            None => self.map.selection().into_iter().collect(),
+        };
+        if nodes.is_empty() {
+            return;
+        }
+        let paths = csv::paths_tree(self.map.doc.tree(), &nodes);
+        if let Ok(text) = csv::write(&paths) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.map.cut = None;
+        }
+    }
+
+    fn clipboard_text(&self, cx: &App) -> Option<String> {
+        cx.read_from_clipboard().and_then(|c| c.text())
+    }
+
+    /// 剪貼簿的專用格式：(第一層快照, docs_dir)。
+    fn clipboard_nodes(&self, cx: &App) -> Option<(Vec<Subtree>, Option<String>)> {
+        let item = cx.read_from_clipboard()?;
+        let native_text = item.metadata().cloned().or_else(|| {
+            let text = item.text()?;
+            self.last_clip.as_ref().filter(|c| c.text == text).map(|c| c.native.clone())
+        })?;
+        let parsed = native::parse(&native_text, false).ok()?;
+        (!parsed.roots.is_empty()).then_some((parsed.roots, parsed.docs_dir))
+    }
+
+    fn check_cut(&mut self, cx: &mut Context<Self>) {
+        if self.map.cut.is_some() {
+            let text = self.clipboard_text(cx);
+            if !self.map.cut_valid(text.as_deref()) {
+                self.needs_layout = true;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn has_clipboard_nodes(&self, cx: &App) -> bool {
+        self.clipboard_nodes(cx).is_some()
+    }
+
+    fn paste(&mut self, mode: PasteMode, target: Option<NodeId>, window: &mut Window, cx: &mut Context<Self>) {
+        self.check_cut(cx);
+        let dest = match target {
+            Some(t) => {
+                let tree = self.map.doc.tree();
+                match mode {
+                    PasteMode::Child => (!tree.has_children(t)).then_some((t, 0)),
+                    _ => {
+                        let n = tree.sibling_number(t);
+                        tree.parent(t).map(|p| (p, if mode == PasteMode::After { n } else { n - 1 }))
+                    }
+                }
+            }
+            None => self.map.paste_target(mode),
+        };
+        let Some((parent, position)) = dest else { return };
+        if self.map.cut.is_some() {
+            if self.map.in_cut_subtree(parent) {
+                return;
+            }
+            let nodes = self.map.cut.as_ref().map(|c| c.nodes.clone()).unwrap_or_default();
+            let noop = self.map.doc.move_target(&nodes, parent, position).is_some_and(|(_, _, n)| n);
+            let e = if noop { None } else { self.map.doc.move_nodes(&nodes, parent, position, None) };
+            if noop || e.is_some() {
+                self.map.cut = None;
+                cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+                self.last_clip = None;
+            }
+            self.after_edit(e, window, cx);
+            return;
+        }
+        let Some((roots, src_dir)) = self.clipboard_nodes(cx) else { return };
+        if let Some((e, map)) = self.map.doc.paste(parent, position, &roots, None) {
+            self.after_edit(Some(e), window, cx);
+            self.copy_docs(src_dir.map(PathBuf::from), &map, window, cx);
+        }
+    }
+
+    /// 貼上與拖曳複製共用的文件複製流程（§10.9）。
+    fn copy_docs(&mut self, src: Option<PathBuf>, map: &[(crate::tree::Uid, crate::tree::Uid)], window: &mut Window, cx: &mut Context<Self>) {
+        let report = docs::copy_for_paste(src.as_deref(), self.docs_dir().as_deref(), map);
+        if !report.copied.is_empty() {
+            self.map.docs.extend(report.copied.iter().copied());
+            self.relayout(window);
+            cx.notify();
+        }
+        if let Some(w) = report.warning() {
+            self.alert("貼上", &w, window, cx, |_, _, _| {});
+        }
+    }
+
+    fn delete(&mut self, target: Option<NodeId>, window: &mut Window, cx: &mut Context<Self>) {
+        let nodes = self.objects(target);
+        if nodes.is_empty() {
+            return;
+        }
+        let tree = self.map.doc.tree();
+        let mut message = if nodes.len() == 1 {
+            format!("是否要刪除「{}」？\n\n路徑：\n  {}", tree.name(nodes[0]), tree.path_names(nodes[0]).join(" > "))
+        } else {
+            format!("是否要刪除已選取的 {} 個節點？", nodes.len())
+        };
+        if nodes.iter().any(|&n| tree.has_children(n)) {
+            message.push_str("\n底下的子節點也會一起刪除。");
+        }
+        self.ask(PromptLevel::Warning, "刪除", &message, &["是", "否"], window, cx, move |this, answer, window, cx| {
+            if answer != 0 {
+                return;
+            }
+            let alive: Vec<NodeId> = nodes.iter().copied().filter(|&n| this.map.doc.tree().contains(n)).collect();
+            if alive.is_empty() {
+                return;
+            }
+            let e = this.map.doc.delete(&alive);
+            this.after_edit(e, window, cx);
+        });
+    }
+
+    /// 開啟節點文件，沒有就先建立（§10.9）。
+    fn open_doc(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.map.doc.tree().contains(node) {
+            return;
+        }
+        if self.map.doc.file_path.is_none() {
+            self.ask(
+                PromptLevel::Info,
+                "開啟文件",
+                "建立文件前要先存檔。要現在存檔嗎？",
+                &["是", "取消"],
+                window,
+                cx,
+                move |this, answer, window, cx| {
+                    if answer == 0 {
+                        this.save(false, window, cx, move |this, saved, window, cx| {
+                            if saved && this.map.doc.file_path.is_some() {
+                                this.open_doc(node, window, cx);
+                            }
+                        });
+                    }
+                },
+            );
+            return;
+        }
+        let Some(dir) = self.docs_dir() else { return };
+        let Some(uid) = self.map.doc.tree().uid(node) else { return };
+        let name = self.map.doc.tree().name(node).to_string();
+        match docs::ensure_doc(&dir, uid, &name) {
+            Ok(path) => {
+                if self.map.docs.insert(uid) {
+                    self.relayout(window);
+                }
+                cx.open_with_system(&path);
+                cx.notify();
+            }
+            Err(msg) => self.alert("開啟文件", &msg, window, cx, |_, _, _| {}),
+        }
+    }
+
+    // ---- 滑鼠（§8.1）----
+
+    fn graph_hit(&self, p: Point<Pixels>) -> (Option<NodeId>, Option<Icon>) {
+        let (x, y) = self.to_graph(p);
+        let l = &self.map.layout;
+        if let Some(n) = l.hit_expander(x, y) {
+            return (Some(n), Some(Icon::Expander(n)));
+        }
+        if let Some(n) = l.hit_doc_icon(x, y) {
+            return (Some(n), Some(Icon::Doc(n)));
+        }
+        let node = l.hit_box(x, y).filter(|b| b.kind == BoxKind::Normal).and_then(|b| b.node);
+        (node, None)
+    }
+
+    fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let editing = self.edit.is_some();
+        match e.button {
+            MouseButton::Left => {
+                if e.modifiers.shift && !editing {
+                    self.gesture = Gesture::Pan { start_mouse: e.position, start_origin: self.origin, right: false };
+                    return;
+                }
+                if editing {
+                    self.commit_edit(false, window, cx);
+                    self.first_click = None;
+                    return;
+                }
+                window.focus(&self.focus, cx);
+                self.check_cut(cx);
+                let (node, icon) = self.graph_hit(e.position);
+                self.gesture = Gesture::Press { pos: e.position, node, ctrl: e.modifiers.control, icon, clicks: e.click_count };
+            }
+            MouseButton::Right => {
+                if editing {
+                    self.commit_edit(false, window, cx);
+                    return;
+                }
+                self.gesture = Gesture::RightPress { pos: e.position, zoomed: false };
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn mouse_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let beyond = |a: Point<Pixels>, b: Point<Pixels>| {
+            f32::from((a.x - b.x).abs()) > DRAG_THRESHOLD || f32::from((a.y - b.y).abs()) > DRAG_THRESHOLD
+        };
+        match std::mem::replace(&mut self.gesture, Gesture::None) {
+            Gesture::Press { pos, node, ctrl, icon, clicks } if e.pressed_button == Some(MouseButton::Left) => {
+                if !beyond(pos, e.position) || icon.is_some() {
+                    self.gesture = Gesture::Press { pos, node, ctrl, icon, clicks };
+                    return;
+                }
+                self.first_click = None;
+                match node {
+                    Some(n) => {
+                        if !self.map.is_marked(n) {
+                            self.map.clear_marks();
+                        }
+                        let moving = if self.map.is_marked(n) { self.map.top_marks() } else { vec![n] };
+                        self.map.select(Some(n));
+                        self.gesture = Gesture::Drag(DragState {
+                            moving,
+                            held: n,
+                            target: None,
+                            zones: Vec::new(),
+                            active: None,
+                            copy: e.modifiers.control,
+                            preview: None,
+                        });
+                        self.relayout(window);
+                        self.update_drag(e.position, e.modifiers.control, window);
+                    }
+                    None => {
+                        let start = self.to_graph(pos);
+                        let base = if ctrl { self.map.seed_marks() } else { Vec::new() };
+                        self.gesture = Gesture::Marquee { start, current: self.to_graph(e.position), base };
+                        self.update_marquee();
+                    }
+                }
+                cx.notify();
+            }
+            Gesture::Drag(d) => {
+                self.gesture = Gesture::Drag(d);
+                self.autoscroll(e.position);
+                self.update_drag(e.position, e.modifiers.control, window);
+                cx.notify();
+            }
+            Gesture::Marquee { start, base, .. } => {
+                self.autoscroll(e.position);
+                self.gesture = Gesture::Marquee { start, current: self.to_graph(e.position), base };
+                self.update_marquee();
+                cx.notify();
+            }
+            Gesture::Pan { start_mouse, start_origin, right } => {
+                let d = e.position - start_mouse;
+                self.set_origin(start_origin.0 + f32::from(d.x), start_origin.1 + f32::from(d.y));
+                self.gesture = Gesture::Pan { start_mouse, start_origin, right };
+                cx.notify();
+            }
+            Gesture::RightPress { pos, zoomed } => {
+                if e.pressed_button == Some(MouseButton::Right) && beyond(pos, e.position) {
+                    self.gesture = Gesture::Pan { start_mouse: pos, start_origin: self.origin, right: true };
+                } else {
+                    self.gesture = Gesture::RightPress { pos, zoomed };
+                }
+            }
+            other => {
+                self.gesture = other;
+                let hover = self.graph_hit(e.position).0.is_some();
+                if hover != self.hover_node {
+                    self.hover_node = hover;
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// 拖到視窗外時往那個方向捲動「超出的距離」，只捲到圖的邊緣剛好露出。
+    fn autoscroll(&mut self, p: Point<Pixels>) {
+        let b = self.viewport;
+        let (x, y) = (f32::from(p.x), f32::from(p.y));
+        let (left, top) = (f32::from(b.origin.x), f32::from(b.origin.y));
+        let (right, bottom) = (left + f32::from(b.size.width), top + f32::from(b.size.height));
+        let (vw, vh) = self.view_size();
+        let (gw, gh) = (self.map.layout.width, self.map.layout.height);
+        let (mut ox, mut oy) = self.origin;
+        if x < left {
+            ox = (ox + (left - x)).min(0.0f32.max(ox));
+        } else if x > right {
+            ox = (ox - (x - right)).max((vw - gw).min(ox));
+        }
+        if y < top {
+            oy = (oy + (top - y)).min(0.0f32.max(oy));
+        } else if y > bottom {
+            oy = (oy - (y - bottom)).max((vh - gh).min(oy));
+        }
+        self.origin = (ox, oy);
+    }
+
+    fn update_marquee(&mut self) {
+        let Gesture::Marquee { start, current, base } = &self.gesture else { return };
+        let r = Rect::new(start.0.min(current.0), start.1.min(current.1), (start.0 - current.0).abs(), (start.1 - current.1).abs());
+        let hits: Vec<NodeId> = self
+            .map
+            .layout
+            .boxes
+            .iter()
+            .filter(|b| b.kind == BoxKind::Normal && b.rect.intersects(&r))
+            .filter_map(|b| b.node)
+            .collect();
+        let marks: Vec<NodeId> = base.iter().copied().chain(hits).collect();
+        self.map.set_marks(marks);
+    }
+
+    fn update_drag(&mut self, p: Point<Pixels>, copy: bool, window: &mut Window) {
+        let (x, y) = self.to_graph(p);
+        let Gesture::Drag(d) = &self.gesture else { return };
+        let (moving, previous) = (d.moving.clone(), d.target);
+        let found = self.map.drop_target(x, y, &moving, copy, previous);
+        let (target, zones) = match found {
+            Some((t, z)) => (Some(t), z),
+            None => (None, Vec::new()),
+        };
+        let active = zones.iter().copied().find(|z| z.rect.contains(x, y));
+        let old = match &self.gesture {
+            Gesture::Drag(d) => (d.active, d.copy, d.preview.is_some()),
+            _ => return,
+        };
+        let need_preview = active != old.0 || copy != old.1 || (active.is_some() && !old.2);
+        let preview = if !need_preview {
+            match &self.gesture {
+                Gesture::Drag(d) => d.preview.clone(),
+                _ => None,
+            }
+        } else {
+            match (active, target) {
+                (Some(z), Some(t)) => {
+                    let mp = MovePreview {
+                        parent: z.parent,
+                        position: z.position,
+                        moving: moving.clone(),
+                        copy,
+                        target: t,
+                        reserve: MindMap::reserve_for(&zones),
+                    };
+                    self.preview_layout(&mp, t, window)
+                }
+                _ => None,
+            }
+        };
+        let active = if preview.is_some() { active } else { None };
+        if let Gesture::Drag(d) = &mut self.gesture {
+            d.target = target;
+            d.zones = zones;
+            d.active = active;
+            d.copy = copy;
+            d.preview = preview;
+        }
+    }
+
+    /// 預覽排版，平移到目標節點和原圖重合。
+    fn preview_layout(&mut self, mp: &MovePreview, target: NodeId, window: &mut Window) -> Option<(Rc<Layout>, f32, f32)> {
+        let text_system = window.text_system().clone();
+        let mut measure = |s: &str| -> f32 {
+            let run = TextRun { len: s.len(), font: font(FONT_FAMILY), color: black(), background_color: None, underline: None, strikethrough: None };
+            f32::from(text_system.shape_line(SharedString::from(s.to_string()), px(FONT_PX), &[run], None).width)
+        };
+        let l = self.map.compute_layout(Some(mp), &mut measure, self.line_height);
+        let after = l.box_of(target)?.rect;
+        let before = self.map.layout.box_of(target)?.rect;
+        Some((Rc::new(l), before.x - after.x, before.y - after.y))
+    }
+
+    fn mouse_up(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match std::mem::replace(&mut self.gesture, Gesture::None) {
+            Gesture::Press { node, ctrl, icon, clicks, .. } if e.button == MouseButton::Left => {
+                if std::mem::take(&mut self.skip_click) {
+                    return;
+                }
+                match icon {
+                    Some(Icon::Expander(n)) => {
+                        self.map.toggle_expanded(n);
+                        self.relayout(window);
+                    }
+                    Some(Icon::Doc(n)) => {
+                        if clicks < 2 {
+                            self.open_doc(n, window, cx);
+                        }
+                    }
+                    None => match node {
+                        Some(n) if ctrl => self.map.toggle_mark(n),
+                        Some(n) => {
+                            let double = clicks >= 2 && self.first_click == Some(n);
+                            self.map.click_node(n);
+                            self.after_select(window, cx);
+                            if double {
+                                self.first_click = None;
+                                self.open_doc(n, window, cx);
+                            } else {
+                                self.first_click = Some(n);
+                            }
+                        }
+                        None if ctrl => {}
+                        None => {
+                            self.map.clear_selection();
+                            self.relayout(window);
+                        }
+                    },
+                }
+                cx.notify();
+            }
+            Gesture::Drag(d) => {
+                self.finish_drag(d, e.modifiers.control, window, cx);
+            }
+            Gesture::Marquee { .. } => cx.notify(),
+            Gesture::Pan { right, .. } => {
+                let _ = right;
+                cx.notify();
+            }
+            Gesture::RightPress { pos, zoomed } if e.button == MouseButton::Right => {
+                if !zoomed {
+                    self.open_context_menu(pos, cx);
+                }
+            }
+            other => self.gesture = other,
+        }
+    }
+
+    fn finish_drag(&mut self, d: DragState, copy: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(zone) = d.active else {
+            self.relayout(window);
+            cx.notify();
+            return;
+        };
+        if copy {
+            let tree = self.map.doc.tree();
+            let snaps = tree.snapshots(&d.moving);
+            let primary = tree.uid(d.held);
+            if let Some((e, map)) = self.map.doc.paste(zone.parent, zone.position, &snaps, primary) {
+                self.after_edit(Some(e), window, cx);
+                let dir = self.docs_dir();
+                self.copy_docs(dir, &map, window, cx);
+            }
+        } else {
+            let e = self.map.doc.move_nodes(&d.moving, zone.parent, zone.position, Some(d.held));
+            self.after_edit(e, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn scroll_wheel(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let dy = match e.delta {
+            ScrollDelta::Pixels(p) => f32::from(p.y),
+            ScrollDelta::Lines(l) => l.y * WHEEL_NOTCH,
+        };
+        let right_held = matches!(self.gesture, Gesture::RightPress { .. } | Gesture::Pan { right: true, .. });
+        if e.modifiers.control || right_held {
+            self.commit_edit(false, window, cx);
+            self.wheel_accum += dy;
+            while self.wheel_accum.abs() >= WHEEL_NOTCH {
+                let up = self.wheel_accum > 0.0;
+                self.wheel_accum -= WHEEL_NOTCH.copysign(self.wheel_accum);
+                let z = if up { self.map.zoom_in_value() } else { self.map.zoom_out_value() };
+                self.zoom_to(z, e.position, window);
+            }
+            match &mut self.gesture {
+                Gesture::RightPress { zoomed, .. } => *zoomed = true,
+                Gesture::Pan { start_mouse, start_origin, .. } => {
+                    *start_mouse = e.position;
+                    *start_origin = self.origin;
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+        self.wheel_accum = 0.0;
+        let (dx, dy) = match e.delta {
+            ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
+            ScrollDelta::Lines(l) => (l.x * 40.0, l.y * 40.0),
+        };
+        let (dx, dy) = if e.modifiers.shift { (dy, 0.0) } else { (dx, dy) };
+        let (vw, vh) = self.view_size();
+        let (gw, gh) = (self.map.layout.width, self.map.layout.height);
+        let (ox, oy) = self.origin;
+        // 一般捲動只在可捲動範圍內，已經平移到範圍外時不再往外。
+        let nx = (ox + dx).clamp((vw - gw).min(0.0).min(ox), 0.0f32.max(ox));
+        let ny = (oy + dy).clamp((vh - gh).min(0.0).min(oy), 0.0f32.max(oy));
+        self.origin = (nx, ny);
+        cx.notify();
+    }
+
+    fn open_context_menu(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let (node, icon) = self.graph_hit(pos);
+        let node = node.or(match icon {
+            Some(Icon::Expander(n) | Icon::Doc(n)) => Some(n),
+            None => None,
+        });
+        let (x, y) = self.to_graph(pos);
+        let on_box = self.map.layout.hit_box(x, y).is_some() || icon.is_some();
+        self.check_cut(cx);
+        self.menu = Some(menu::OpenMenu::context(self, node.or(self.map.selection()), !on_box, pos, cx));
+        cx.notify();
+    }
+
+    // ---- 鍵盤（§8.2）----
+
+    fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        let m = k.modifiers;
+        let key = k.key.as_str();
+        if self.overlay.is_some() {
+            if key == "escape" && self.close_overlay_on_escape(window, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        // Alt+字母開功能表列的選單。
+        if let Some(i) = menu::bar_for_key(key, &m) {
+            cx.stop_propagation();
+            self.commit_edit(false, window, cx);
+            self.menu = Some(menu::OpenMenu::bar(self, i, true, cx));
+            cx.notify();
+            return;
+        }
+        // 選單開著：方向鍵移動反白、Enter 執行、Esc 關閉，其他按鍵不處理。
+        if let Some(open) = self.menu.as_mut() {
+            cx.stop_propagation();
+            match key {
+                "escape" => self.menu = None,
+                "up" => open.move_highlight(-1),
+                "down" => open.move_highlight(1),
+                "left" | "right" => {
+                    if let Some(b) = open.bar_index {
+                        let next = if key == "left" { (b + 3) % 4 } else { (b + 1) % 4 };
+                        self.menu = Some(menu::OpenMenu::bar(self, next, true, cx));
+                    }
+                }
+                "enter" | "space" => {
+                    if let Some(cmd) = open.highlighted_cmd() {
+                        let target = open.target;
+                        self.menu = None;
+                        cx.defer_in(window, move |this, window, cx| this.run(cmd, target, window, cx));
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(cmd) = app_shortcut(key, m) {
+            cx.stop_propagation();
+            self.run(cmd, None, window, cx);
+            return;
+        }
+        if self.edit.is_some() {
+            match key {
+                "enter" => {
+                    cx.stop_propagation();
+                    self.commit_edit(true, window, cx);
+                }
+                "escape" => {
+                    cx.stop_propagation();
+                    self.cancel_edit(window, cx);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if !self.focus.is_focused(window) {
+            return;
+        }
+        if self.canvas_key(key, m, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_modifiers(&mut self, e: &ModifiersChangedEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.gesture, Gesture::Drag(_)) {
+            let p = window.mouse_position();
+            self.update_drag(p, e.modifiers.control, window);
+            cx.notify();
+        }
+    }
+
+    /// 畫布的按鍵；回傳 true 表示處理了。
+    fn canvas_key(&mut self, key: &str, m: Modifiers, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let ctrl = m.control;
+        let shift = m.shift;
+        let alt = m.alt;
+        // MindMap 專屬。
+        match (key, ctrl, shift, alt) {
+            ("enter", true, false, false) => {
+                self.run(Cmd::OpenDoc, None, window, cx);
+                return true;
+            }
+            ("enter", false, false, false) => {
+                self.run(Cmd::InsertAfter, None, window, cx);
+                return true;
+            }
+            ("a", true, false, false) => {
+                self.run(Cmd::SelectAll, None, window, cx);
+                return true;
+            }
+            // 空白鍵：有子節點的選取節點展開／收合。
+            ("space", false, false, false) => {
+                self.map.reset_digits();
+                if let Some(n) = self.map.selection().filter(|&n| self.map.doc.tree().has_children(n)) {
+                    self.map.toggle_expanded(n);
+                    self.after_select(window, cx);
+                }
+                return true;
+            }
+            _ => {}
+        }
+        // Esc。
+        if key == "escape" {
+            self.map.reset_digits();
+            if matches!(self.gesture, Gesture::Pan { .. }) {
+                if let Gesture::Pan { start_origin, .. } = std::mem::replace(&mut self.gesture, Gesture::None) {
+                    self.set_origin(start_origin.0, start_origin.1);
+                }
+                cx.notify();
+                return true;
+            }
+            if matches!(self.gesture, Gesture::Drag(_)) {
+                self.gesture = Gesture::None;
+                self.skip_click = true;
+                self.relayout(window);
+                cx.notify();
+                return true;
+            }
+            self.check_cut(cx);
+            if self.map.cut.take().is_some() {
+                cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+                self.last_clip = None;
+                self.relayout(window);
+                cx.notify();
+                return true;
+            }
+            let did = self.map.clear_selection();
+            if did {
+                self.relayout(window);
+                cx.notify();
+            }
+            return did;
+        }
+        // 編輯指令。
+        let cmd = match (key, ctrl, shift, alt) {
+            ("c", true, false, false) => Some(Cmd::Copy),
+            ("c", true, true, false) => Some(Cmd::CopyPath),
+            ("space", true, false, false) => Some(Cmd::ToggleMark),
+            ("z", true, false, false) => Some(Cmd::Undo),
+            ("y", true, false, false) | ("z", true, true, false) => Some(Cmd::Redo),
+            ("x", true, false, false) => Some(Cmd::Cut),
+            ("v", true, false, false) => Some(Cmd::Paste(PasteMode::After)),
+            ("v", true, true, false) => Some(Cmd::Paste(PasteMode::Before)),
+            ("v", true, false, true) => Some(Cmd::Paste(PasteMode::Child)),
+            ("delete", false, false, false) => Some(Cmd::Delete),
+            ("f2", false, false, false) => Some(Cmd::Rename),
+            ("i", true, false, false) => Some(Cmd::InsertAfter),
+            ("i", true, true, false) => Some(Cmd::InsertBefore),
+            ("g", true, false, false) => Some(Cmd::Group),
+            ("enter", false, true, false) => Some(Cmd::InsertBefore),
+            ("f10", false, true, false) | ("menu", false, false, false) => {
+                if let Some(s) = self.map.selection().and_then(|s| self.map.layout.box_of(s)) {
+                    let r = s.rect;
+                    let o = self.screen_origin();
+                    let pos = point(o.x + px(r.x + r.w / 2.0), o.y + px(r.bottom()));
+                    let target = self.map.selection();
+                    self.check_cut(cx);
+                    self.menu = Some(menu::OpenMenu::context(self, target, false, pos, cx));
+                    cx.notify();
+                }
+                return true;
+            }
+            _ => None,
+        };
+        if let Some(cmd) = cmd {
+            self.run(cmd, None, window, cx);
+            return true;
+        }
+        // 導覽鍵。
+        let nav = match key {
+            "up" => Some(Nav::Up),
+            "down" => Some(Nav::Down),
+            "home" => Some(Nav::Home),
+            "end" => Some(Nav::End),
+            _ => None,
+        };
+        if let Some(nav) = nav {
+            if ctrl || shift {
+                self.map.nav_mark(nav, ctrl, shift);
+            } else {
+                self.map.nav(nav);
+            }
+            self.after_select(window, cx);
+            return true;
+        }
+        match (key, ctrl, shift, alt) {
+            ("left", false, false, false) => {
+                self.map.nav_left();
+                self.after_select(window, cx);
+                true
+            }
+            ("right", false, false, false) => {
+                if self.map.nav_right() {
+                    self.relayout(window);
+                    if let Some(s) = self.map.selection() {
+                        self.map.forward_from(s);
+                    }
+                }
+                self.after_select(window, cx);
+                true
+            }
+            ("right", false, true, false) => {
+                self.map.reset_digits();
+                self.map.expand_selected();
+                self.after_select(window, cx);
+                true
+            }
+            ("left", false, true, false) => {
+                self.map.reset_digits();
+                self.map.collapse_selected();
+                self.after_select(window, cx);
+                true
+            }
+            ("*", false, _, false) | ("8", false, true, false) => {
+                self.map.reset_digits();
+                self.run(Cmd::ExpandAll, None, window, cx);
+                true
+            }
+            // GPUI 不區分數字鍵盤與主鍵盤的 `/`，兩者都收合（§8.2 的偏差，見報告）。
+            ("/", false, false, false) => {
+                self.map.reset_digits();
+                self.run(Cmd::CollapseAll, None, window, cx);
+                true
+            }
+            (d, false, false, false) if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
+                let c = d.chars().next().unwrap_or('0');
+                if self.map.digit(c) {
+                    self.after_select(window, cx);
+                }
+                self.map.show_index
+            }
+            _ => false,
+        }
+    }
+
+    fn on_tab(&mut self, _shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit.is_some() {
+            // 編輯框失去焦點的行為：非互動模式套用。
+            self.commit_edit(false, window, cx);
+            return;
+        }
+        self.run(Cmd::InsertChild, None, window, cx);
+    }
+
+    // ---- 關閉 ----
+
+    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.commit_edit(false, window, cx);
+        if !self.map.doc.dirty {
+            return true;
+        }
+        self.confirm_unsaved(window, cx, |this, _window, cx| {
+            this.map.doc.dirty = false;
+            cx.quit();
+        });
+        false
+    }
+
+    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.request_close(window, cx) {
+            cx.quit();
+        }
+    }
+}
+
+/// 應用程式功能表的快捷鍵（§8.2 第 1 項）；編輯中也生效。
+/// 文字框配色：只指定選取色（主題的 accent 在淺色主題裡近乎白色，看不出反白），其餘沿用主題。
+pub(super) fn editor_style() -> InputEditorStyle {
+    InputEditorStyle { selection: paint::color_a(paint::ACCENT, 0.35), ..InputEditorStyle::default() }
+}
+
+fn app_shortcut(key: &str, m: Modifiers) -> Option<Cmd> {
+    let (c, s, a) = (m.control, m.shift, m.alt);
+    Some(match (key, c, s, a) {
+        ("n", true, false, false) => Cmd::New,
+        ("o", true, false, false) => Cmd::Open,
+        ("s", true, false, false) => Cmd::Save,
+        ("s", true, true, false) => Cmd::SaveAs,
+        ("i", false, true, true) => Cmd::ToggleIndex,
+        ("n", false, true, true) => Cmd::ToggleChildCount,
+        ("=" | "+", true, _, false) => Cmd::ZoomIn,
+        ("-", true, false, false) => Cmd::ZoomOut,
+        ("0", true, false, false) => Cmd::ZoomReset,
+        ("0", true, false, true) => Cmd::ZoomFit,
+        ("f4", false, false, true) => Cmd::Exit,
+        _ => return None,
+    })
+}
+
+impl Render for MapView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_layout(window);
+        let view = cx.entity();
+        let layout_rc = self.map.layout.clone();
+        let origin_offset = self.origin;
+        let center = self.center_offset();
+
+        // 拖曳中：有落點時顯示預覽圖，否則原圖；插入區塊畫在上面。
+        let (paint_layout, preview_shift, drop_info, show_marks) = match &self.gesture {
+            Gesture::Drag(d) => {
+                let drop = d.target.and_then(|t| layout_rc.box_of(t)).map(|b| (b.rect, d.zones.clone(), d.active.map(|z| z.kind)));
+                match &d.preview {
+                    Some((l, dx, dy)) => (l.clone(), (*dx, *dy), drop, false),
+                    None => (layout_rc.clone(), (0.0, 0.0), drop, true),
+                }
+            }
+            _ => (layout_rc.clone(), (0.0, 0.0), None, true),
+        };
+        let marquee = match &self.gesture {
+            Gesture::Marquee { start, current, .. } => Some(Rect::new(
+                start.0.min(current.0),
+                start.1.min(current.1),
+                (start.0 - current.0).abs(),
+                (start.1 - current.1).abs(),
+            )),
+            _ => None,
+        };
+        let marks: HashSet<NodeId> = self.map.mark_set().clone();
+        let cursor = match &self.gesture {
+            Gesture::Drag(d) if d.active.is_none() => CursorStyle::OperationNotAllowed,
+            Gesture::Drag(_) => CursorStyle::PointingHand,
+            Gesture::Pan { .. } => CursorStyle::ResizeUpRightDownLeft,
+            _ if self.hover_node => CursorStyle::PointingHand,
+            _ => CursorStyle::Arrow,
+        };
+
+        let canvas_el = canvas(
+            move |bounds, window, _cx| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, cx| {
+                window.paint_quad(fill(bounds, white()));
+                let base = point(bounds.origin.x + px(origin_offset.0), bounds.origin.y + px(origin_offset.1 + center));
+                let o = point(base.x + px(preview_shift.0), base.y + px(preview_shift.1));
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    let input = paint::PaintInput {
+                        layout: &paint_layout,
+                        origin: o,
+                        marks: &marks,
+                        show_marks,
+                        marquee,
+                        drop: drop_info.as_ref().map(|(t, z, a)| paint::DropPaint { target: *t, zones: z, active: *a, origin: base }),
+                    };
+                    paint::paint(&input, window, cx);
+                });
+                window.set_cursor_style(cursor, &hitbox);
+
+                let v = view.clone();
+                let hb = hitbox.clone();
+                window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && hb.is_hovered(window) {
+                        v.update(cx, |this, cx| this.mouse_down(e, window, cx));
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        v.update(cx, |this, cx| this.mouse_move(e, window, cx));
+                    }
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        v.update(cx, |this, cx| this.mouse_up(e, window, cx));
+                    }
+                });
+                view.update(cx, |this, cx| {
+                    if this.viewport != bounds {
+                        this.viewport = bounds;
+                        cx.notify();
+                    }
+                });
+                let v = view.clone();
+                let hb = hitbox.clone();
+                window.on_mouse_event(move |e: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && hb.is_hovered(window) {
+                        v.update(cx, |this, cx| this.scroll_wheel(e, window, cx));
+                    }
+                });
+            },
+        )
+        .size_full();
+
+        let mut canvas_area = div().relative().flex_1().min_h_0().overflow_hidden().child(canvas_el);
+        // 小地圖在編輯框之下：編輯框變長時不會被小地圖蓋住。
+        if let Some(m) = self.render_minimap(cx) {
+            canvas_area = canvas_area.child(m);
+        }
+        if let Some(session) = &self.edit
+            && let Some(b) = self.edit_box(&session.kind)
+        {
+            // 編輯框疊在方塊上：同樣的外框與圓角，文字從方塊文字的位置開始；文字變長時才往右、往下長。
+            let (rect, scale) = (b.rect, self.map.layout.scale);
+            let text = session.input.read(cx).value().to_string();
+            let measure = |s: &str| Self::text_width(window, s);
+            let lines = wrap(&text, layout::MAX_NAME_WIDTH, &measure);
+            let widest = lines.iter().map(|l| measure(l)).fold(0.0, f32::max) * scale;
+            let inset_x = b.name_x - rect.x;
+            let inset_y = layout::PADDING_Y * scale;
+            // 文字框右邊固定保留 TEXTAREA_RIGHT_MARGIN 給游標，寬度不夠時最後一個字會被折到下一行。
+            let w = rect.w.max(inset_x + widest + TEXTAREA_RIGHT_MARGIN + 1.0);
+            let h = rect.h.max(lines.len().max(1) as f32 * self.line_height * scale + 2.0 * inset_y);
+            let radius = if b.rounded { 6.0 * scale } else { 0.0 };
+            canvas_area = canvas_area.child(
+                div()
+                    .key_context(EDIT_CONTEXT)
+                    .absolute()
+                    .left(px(self.origin.0 + rect.x))
+                    .top(px(self.origin.1 + center + rect.y))
+                    .w(px(w))
+                    .h(px(h))
+                    .pl(px(inset_x - 1.0))
+                    .pt(px(inset_y - 1.0))
+                    .rounded(px(radius))
+                    .bg(white())
+                    .border_1()
+                    .border_color(paint::color(paint::ACCENT))
+                    .font_family(FONT_FAMILY)
+                    .text_size(px(FONT_PX * scale))
+                    .line_height(px(self.line_height * scale))
+                    .text_color(black())
+                    .child(Textarea::new(&session.input)),
+            );
+        }
+
+
+        let status = div()
+            .h(px(STATUS_BAR_H))
+            .flex()
+            .flex_row()
+            .items_center()
+            .border_t_1()
+            .border_color(rgb(0xd0d0d0))
+            .bg(rgb(0xf3f3f3))
+            .text_size(px(12.))
+            .child(div().flex_1().px(px(8.)).overflow_hidden().whitespace_nowrap().child(self.status_text()))
+            .child(div().h_full().w(px(1.)).bg(rgb(0xd0d0d0)))
+            .child(div().w(px(64.)).px(px(8.)).child(format!("{}%", (self.map.layout.scale * 100.0).round())));
+
+        let mut root = div()
+            .id("mindmap")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(white())
+            .text_color(black())
+            .font_family("Microsoft JhengHei UI")
+            .key_context(CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &TabKey, window, cx| this.on_tab(false, window, cx)))
+            .on_action(cx.listener(|this, _: &ShiftTabKey, window, cx| this.on_tab(true, window, cx)))
+            .on_action(cx.listener(|this, _: &CommitEdit, window, cx| {
+                this.commit_edit(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CancelEdit, window, cx| this.cancel_edit(window, cx)))
+            .capture_key_down(cx.listener(Self::on_key))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                let target = paths.paths().iter().find(|p| files::is_openable(p)).cloned();
+                if let Some(path) = target {
+                    cx.defer_in(window, move |this, window, cx| {
+                        window.activate_window();
+                        this.commit_edit(false, window, cx);
+                        this.confirm_unsaved(window, cx, move |this, window, cx| this.load_path(&path, window, cx));
+                    });
+                }
+                let _ = this;
+            }))
+            .child(menu::menu_bar(self, cx))
+            .child(canvas_area)
+            .child(status);
+        if let Some(o) = self.render_overlay(cx) {
+            root = root.child(o);
+        }
+        if let Some(m) = &self.menu {
+            root = root.child(menu::render_open(m, self, cx));
+        }
+        root
+    }
+}

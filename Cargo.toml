@@ -4,3 +4,32 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+gpui-kit = { version = "=0.9.0", default-features = false }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+unicode-linebreak = "0.1"
+unicode-segmentation = "1"
+rfd = { version = "=0.18.0", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory"] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+# 發行版縮小體積（約 15 MB → 9 MB）：去掉符號、整體連結時最佳化、以體積為主的最佳化。
+# panic = "abort"：Windows 上 UI 的 panic 發生在視窗程序回呼裡，本來就無法展開而會直接結束，改 abort 不影響行為，只省下展開表。
+[profile.release]
+strip = true
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+panic = "abort"
