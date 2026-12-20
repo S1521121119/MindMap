@@ -1,0 +1,81 @@
+# MindMap
+
+用 Rust + [GPUI](https://www.gpui.rs/) 寫的 Windows 心智圖編輯器。整張圖可以只用鍵盤編輯，每個節點都能附一份 Markdown 文件，也能匯出成 PNG、CSV 或樹狀文字。
+
+![主畫面](docs/images/overview.png)
+
+## 下載
+
+到 [Releases](https://github.com/S1521121119/MindMap/releases) 下載 `mind_map.exe`，不用安裝就能直接執行。執行檔已經靜態連結 C 執行階段，乾淨的 Windows 10/11 也不必另外安裝 VC++ 可轉散發套件。
+
+## 功能
+
+- **心智圖畫布**：自動排版，名稱太長時自動換行。支援縮放（20%～500%）、平移、展開與收合，右下角有小地圖。
+- **鍵盤優先**：`Tab` 新增子節點，`Enter` 新增兄弟節點，方向鍵移動選取，`F2` 改名，輸入數字可以直接跳到對應編號的兄弟節點。
+- **多選**：可以用 `Ctrl` + 點擊、`Shift` + 方向鍵或框選一次選取多個節點，再一起剪下、複製、刪除或群組（`Ctrl+G`）。
+- **拖曳搬移與複製**：拖動節點時會預覽落點，可以放到目標節點之前、之後或底下；拖曳時按住 `Ctrl` 改成複製。
+- **復原／重做**：所有樹的編輯都能復原。
+- **節點文件**：雙擊節點或按 `Ctrl+Enter`，會用系統預設的編輯器開啟這個節點的 Markdown 文件。文件存放在 `.mindmap` 檔旁邊的 `{檔名}_docs/` 資料夾。
+- **檔案格式**：以 `.mindmap` 原生格式存檔，也能開啟與匯入 CSV（支援用 `|` 展開多個項目），還可以把檔案直接拖進視窗開啟。
+- **匯出**：可以匯出 PNG 圖片（能直接複製到剪貼簿）、CSV 與樹狀文字（`├─`、`└─`）。
+
+### 多選與顯示編號
+
+![多選](docs/images/multi-select.png)
+
+### 右鍵選單
+
+![右鍵選單](docs/images/context-menu.png)
+
+### 匯出樹狀文字
+
+![匯出樹狀文字](docs/images/export-text.png)
+
+## CSV 格式
+
+每一列是一條從第一層到葉節點的路徑。第一列如果是 `Level1,...` 表頭就會略過。一格裡用 `|` 隔開多個名稱時，會展開成多條路徑：
+
+```csv
+Level1,Level2,Level3
+產品規劃,目標,提升留存率|擴大海外市場
+產品規劃,團隊,設計|前端|後端|測試
+```
+
+## 常用快捷鍵
+
+| 按鍵 | 動作 |
+| :--- | :--- |
+| `Tab` / `Enter` / `Shift+Enter` | 插入子項／插入在後面／插入在前面 |
+| `F2` | 改名 |
+| `Delete` | 刪除 |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | 複製／剪下／貼在後面 |
+| `Ctrl+Shift+V` / `Ctrl+Alt+V` | 貼在前面／貼成子節點 |
+| `Ctrl+Shift+C` | 複製節點路徑 |
+| `Ctrl+Z` / `Ctrl+Y` | 復原／重做 |
+| `Ctrl+G` | 群組 |
+| `Ctrl+A` | 全選 |
+| `Ctrl+Space` / `Ctrl` + 點擊 | 切換多選 |
+| `Space` | 切換展開 |
+| `*` / 數字鍵盤 `/` | 展開或收合整個子樹 |
+| `Shift+→` / `Shift+←` | 展開／收合 |
+| `Ctrl+Enter` | 開啟節點文件 |
+| `Ctrl` + 滾輪、`Ctrl++` / `Ctrl+-` | 縮放 |
+| `Ctrl+0` / `Ctrl+Alt+0` | 重設縮放／符合視窗 |
+| `Shift+Alt+I` / `Shift+Alt+N` | 顯示編號／顯示子節點數 |
+| 右鍵拖曳、`Shift` + 左鍵拖曳 | 平移畫布 |
+
+完整的行為規格請見 [docs/mindmap-gpui-migration.md](docs/mindmap-gpui-migration.md)。
+
+## 從原始碼建置
+
+需要 Rust（edition 2024）和 MSVC 工具鏈：
+
+```powershell
+cargo build --release
+```
+
+建置好的執行檔在 `target/release/mind_map.exe`。也可以在命令列帶入檔案路徑，啟動時直接開啟那個檔案：
+
+```powershell
+mind_map.exe plan.mindmap
+```
