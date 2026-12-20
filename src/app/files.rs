@@ -380,10 +380,32 @@ impl MapView {
         self.save_bytes(title, "PNG", &["png"], png.bytes.clone(), window, cx);
     }
 
-    /// 在背景把整棵樹（含節點文件）轉成單一網頁檔，轉好再開另存對話框。
+    /// 匯出網頁；有節點文件又有未存變更時先提醒存檔。
     pub(super) fn export_html(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        const TITLE: &str = "匯出網頁";
         self.commit_edit(false, window, cx);
+        // mermaid 轉圖萬一 panic，發行版（panic = "abort"）會直接結束，所以有文件又有未存變更時先問要不要存檔。
+        if !self.map.doc.dirty || self.map.docs.is_empty() {
+            self.start_html_export(window, cx);
+            return;
+        }
+        let message = format!(
+            "匯出網頁會把節點文件裡的 mermaid 圖轉成圖片，遇到無法處理的圖時程式可能會直接結束。\n\n是否要先儲存「{}」的變更？",
+            self.map.doc.display_name
+        );
+        self.ask(PromptLevel::Warning, "匯出網頁", &message, &["是", "否", "取消"], window, cx, |this, answer, window, cx| match answer {
+            0 => this.save(false, window, cx, |this, saved, window, cx| {
+                if saved {
+                    this.start_html_export(window, cx);
+                }
+            }),
+            1 => this.start_html_export(window, cx),
+            _ => {}
+        });
+    }
+
+    /// 在背景把整棵樹（含節點文件）轉成單一網頁檔，轉好再開另存對話框。
+    fn start_html_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        const TITLE: &str = "匯出網頁";
         let map = &self.map;
         let tree = map.doc.tree().clone();
         let expanded = tree.descendants(ROOT).into_iter().filter(|&n| map.is_expanded(n)).collect();
