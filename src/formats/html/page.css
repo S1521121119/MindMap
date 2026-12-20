@@ -1,0 +1,113 @@
+:root {
+  --gap: 30px;
+  --line: #a3adbd;
+  --border: #8d9ab0;
+  --accent: #2f6fdb;
+  --sel-bg: #e6effd;
+  --muted: #5d6b80;
+  font-family: "Segoe UI", "Microsoft JhengHei", "PingFang TC", "Noto Sans TC", system-ui, sans-serif;
+  color: #1f2933;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; }
+body { background: #fff; font-size: 14px; }
+ul { list-style: none; margin: 0; padding: 0; }
+
+#app { display: flex; height: 100vh; overflow: hidden; }
+#map { flex: 1 1 0; min-width: 0; overflow: auto; padding: 24px 32px 48px; outline: none; }
+
+/* 心智圖：每個節點是一列 [方框][子節點欄]，連接線用偽元素畫。 */
+.kids { display: flex; flex-direction: column; position: relative; }
+.node { position: relative; display: flex; align-items: center; padding: 4px 0; }
+.kids:not(.root) > .node { padding-left: var(--gap); }
+.node:not(.open) > .kids { display: none; }
+
+/* 父節點到子節點欄的短線 */
+.node > .kids::before {
+  content: ""; position: absolute; top: 50%; left: 0; width: calc(var(--gap) / 2);
+  border-top: 1px solid var(--line);
+}
+/* 子節點：橫線接到自己的方框，直線把同一欄的兄弟串起來 */
+.kids:not(.root) > .node::before {
+  content: ""; position: absolute; top: 50%; left: calc(var(--gap) / 2); width: calc(var(--gap) / 2);
+  border-top: 1px solid var(--line);
+}
+.kids:not(.root) > .node::after {
+  content: ""; position: absolute; top: 0; bottom: 0; left: calc(var(--gap) / 2);
+  border-left: 1px solid var(--line);
+}
+.kids:not(.root) > .node:first-child::after { top: 50%; }
+.kids:not(.root) > .node:last-child::after { bottom: 50%; }
+.kids:not(.root) > .node:only-child::after { display: none; }
+
+.label {
+  position: relative; z-index: 1; display: flex; align-items: center; gap: 6px;
+  max-width: 320px; padding: 5px 10px; background: #fff;
+  border: 1px solid var(--border); border-radius: 6px;
+  user-select: none; -webkit-user-select: none; cursor: default;
+}
+.name { line-height: 1.4; overflow-wrap: anywhere; }
+.label:hover { border-color: var(--accent); }
+.sel > .label { border-color: var(--accent); background: var(--sel-bg); box-shadow: 0 0 0 2px rgba(47, 111, 219, .3); }
+
+.exp {
+  position: relative; flex: none; width: 16px; height: 16px; padding: 0; cursor: pointer;
+  border: 1px solid var(--border); border-radius: 50%; background: #fff;
+}
+.exp::before {
+  content: ""; position: absolute; left: 3px; top: 4px; width: 5px; height: 5px;
+  border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg);
+}
+.open > .label > .exp::before { left: 4px; top: 3px; transform: rotate(45deg); }
+.exp:hover { border-color: var(--accent); background: var(--sel-bg); }
+
+.doc-icon {
+  flex: none; width: 13px; height: 16px; padding: 3px 2px; cursor: pointer;
+  border: 1.5px solid var(--muted); border-radius: 2px; background: transparent content-box;
+  background-image: repeating-linear-gradient(var(--muted) 0 1.5px, transparent 1.5px 3.5px);
+}
+.doc-icon:hover { border-color: var(--accent); background-image: repeating-linear-gradient(var(--accent) 0 1.5px, transparent 1.5px 3.5px); }
+
+/* 右側文件面板 */
+#splitter { flex: none; width: 6px; cursor: col-resize; background: #e8ecf2; touch-action: none; }
+#splitter:hover, #splitter.drag { background: #b7c7e2; }
+#panel {
+  flex: none; display: flex; flex-direction: column; background: #fff;
+  width: var(--panel-w, 45%); min-width: 280px; max-width: calc(100% - 280px);
+}
+#panel > header {
+  display: flex; align-items: center; gap: 8px; padding: 8px 12px;
+  border-bottom: 1px solid #dde3ec; background: #f6f8fb; font-weight: 600;
+}
+#panel-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#panel-close {
+  flex: none; width: 26px; height: 26px; padding: 0; font-size: 20px; line-height: 1; color: var(--muted);
+  border: 1px solid transparent; border-radius: 4px; background: transparent; cursor: pointer;
+}
+#panel-close:hover { border-color: var(--border); background: #fff; }
+#doc { flex: 1; overflow: auto; padding: 8px 24px 48px; outline: none; line-height: 1.65; overflow-wrap: break-word; }
+
+#doc h1, #doc h2, #doc h3, #doc h4, #doc h5, #doc h6 { line-height: 1.3; margin: 1.4em 0 .5em; }
+#doc h1 { font-size: 1.7em; padding-bottom: .25em; border-bottom: 1px solid #e3e8ef; }
+#doc h2 { font-size: 1.4em; padding-bottom: .2em; border-bottom: 1px solid #eef1f5; }
+#doc h3 { font-size: 1.2em; }
+#doc p, #doc ul, #doc ol, #doc table, #doc pre, #doc blockquote { margin: .8em 0; }
+#doc ul { list-style: disc; padding-left: 1.6em; }
+#doc ol { padding-left: 1.8em; }
+#doc li > ul, #doc li > ol { margin: .2em 0; }
+#doc li:has(> input[type="checkbox"]) { list-style: none; margin-left: -1.2em; }
+#doc a { color: var(--accent); }
+#doc code { padding: .15em .35em; border-radius: 4px; background: #eef1f6; font: .9em Consolas, "Cascadia Mono", "Courier New", monospace; }
+#doc pre { padding: 12px 14px; overflow: auto; border-radius: 6px; background: #f4f6f9; border: 1px solid #e3e8ef; line-height: 1.5; }
+#doc pre code { padding: 0; background: none; font-size: .88em; }
+#doc blockquote { padding: .1em 1em; color: #4a586b; border-left: 4px solid #c3cfe2; background: #f8fafc; }
+#doc table { border-collapse: collapse; display: block; max-width: 100%; overflow: auto; }
+#doc th, #doc td { padding: 6px 12px; border: 1px solid #d5dce7; }
+#doc th { background: #f1f4f9; }
+#doc tr:nth-child(even) td { background: #fafbfd; }
+#doc hr { border: 0; border-top: 1px solid #dde3ec; margin: 1.5em 0; }
+#doc img, #doc svg { max-width: 100%; height: auto; }
+#doc .mermaid { margin: 1em 0; overflow: auto; text-align: center; }
+#doc pre.mermaid-error { border-color: #e4a9a9; background: #fdf3f3; }
+#doc pre.mermaid-error .err { display: block; margin-top: .6em; color: #b42318; font-weight: 600; }

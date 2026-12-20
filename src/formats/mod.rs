@@ -1,6 +1,7 @@
 //! 檔案與文字格式（規格 §5）。
 
 pub mod csv;
+pub mod html;
 pub mod native;
 pub mod tree_text;
 

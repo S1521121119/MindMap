@@ -7,6 +7,13 @@ use std::fmt;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct NodeId(u32);
 
+impl NodeId {
+    /// arena 序號，匯出網頁時當節點的穩定識別。
+    pub fn index(self) -> u32 {
+        self.0
+    }
+}
+
 /// 看不見的虛擬樹根。
 pub const ROOT: NodeId = NodeId(0);
 
