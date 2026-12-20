@@ -87,6 +87,8 @@
 
   // ---- 滑鼠 ----
 
+  $('#panel-close').addEventListener('click', closeDoc);
+
   map.addEventListener('click', (e) => {
     map.focus({ preventScroll: true });
     const label = e.target.closest('.label');
