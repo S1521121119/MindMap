@@ -110,4 +110,4 @@ ul { list-style: none; margin: 0; padding: 0; }
 #doc img, #doc svg { max-width: 100%; height: auto; }
 #doc .mermaid { margin: 1em 0; overflow: auto; text-align: center; }
 #doc pre.mermaid-error { border-color: #e4a9a9; background: #fdf3f3; }
-#doc pre.mermaid-error .err { display: block; margin-top: .6em; color: #b42318; font-weight: 600; }
+#doc pre.mermaid-error .err { display: block; margin-top: .6em; color: #b42318; font-weight: 600; white-space: pre-wrap; overflow-wrap: anywhere; }
