@@ -18,6 +18,7 @@ pub enum Cmd {
     ExportCsv,
     ExportText,
     ExportImage,
+    ExportHtml,
     SaveImage,
     Undo,
     Redo,
@@ -116,6 +117,7 @@ impl OpenMenu {
                 item("匯出 > 樹狀文字 (.txt)...", "", true, Cmd::ExportText),
                 item("匯出 > 表格 (.csv)...", "", true, Cmd::ExportCsv),
                 item("匯出 > 圖片 (.png)...", "", true, Cmd::ExportImage),
+                item("匯出 > 網頁 (.html)...", "", true, Cmd::ExportHtml),
             ],
         };
         let mut menu = OpenMenu { pos, entries, target: None, bar_index: Some(index), highlight: None };

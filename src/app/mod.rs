@@ -1,6 +1,7 @@
 //! 應用程式外殼與畫布（§8～§10）：把 GPUI 的輸入翻成 `MindMap` 的呼叫，執行檔案與剪貼簿動作。
 
 mod files;
+mod html_export;
 mod image;
 mod minimap;
 mod menu;
@@ -539,6 +540,7 @@ impl MapView {
             Cmd::ExportCsv => self.export_csv(window, cx),
             Cmd::ExportText => self.export_text(window, cx),
             Cmd::ExportImage => self.export_image(true, window, cx),
+            Cmd::ExportHtml => self.export_html(window, cx),
             Cmd::SaveImage => self.export_image(false, window, cx),
             Cmd::Undo | Cmd::Redo => {
                 let e = if cmd == Cmd::Undo { self.map.doc.undo() } else { self.map.doc.redo() };

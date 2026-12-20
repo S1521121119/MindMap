@@ -9,10 +9,12 @@ use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use gpui_kit::*;
 
 use super::MapView;
+use super::html_export::{self, HtmlJob};
 use super::image::{self, Png};
 use crate::docs;
 use crate::document::{Document, UNTITLED};
 use crate::formats::{Warnings, csv, native, tree_text};
+use crate::tree::ROOT;
 
 /// 應用程式內的模態視窗。
 pub enum Overlay {
@@ -375,14 +377,36 @@ impl MapView {
     }
 
     fn save_png(&mut self, png: Arc<Png>, title: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        let (name, dir) = self.default_target("png");
+        self.save_bytes(title, "PNG", &["png"], png.bytes.clone(), window, cx);
+    }
+
+    /// 在背景把整棵樹（含節點文件）轉成單一網頁檔，轉好再開另存對話框。
+    pub(super) fn export_html(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        const TITLE: &str = "匯出網頁";
+        self.commit_edit(false, window, cx);
+        let map = &self.map;
+        let tree = map.doc.tree().clone();
+        let expanded = tree.descendants(ROOT).into_iter().filter(|&n| map.is_expanded(n)).collect();
+        let title = Path::new(&self.default_target("html").0).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let job = HtmlJob { title, tree, expanded, selected: map.selection(), docs_dir: self.docs_dir(), with_docs: map.docs.clone() };
+        let task = cx.background_spawn(async move { html_export::build(&job) });
         cx.spawn_in(window, async move |this, cx| {
-            let mut dialog = rfd::AsyncFileDialog::new().set_title(title).add_filter("PNG", &["png"]).set_file_name(name);
+            let html = task.await;
+            let _ = this.update_in(cx, |this, window, cx| this.save_bytes(TITLE, "網頁", &["html", "htm"], html.into_bytes(), window, cx));
+        })
+        .detach();
+    }
+
+    /// 另存對話框（預設檔名與資料夾見 §10.5），寫入失敗跳警告。
+    fn save_bytes(&mut self, title: &'static str, filter: &'static str, exts: &'static [&'static str], bytes: Vec<u8>, window: &mut Window, cx: &mut Context<Self>) {
+        let (name, dir) = self.default_target(exts[0]);
+        cx.spawn_in(window, async move |this, cx| {
+            let mut dialog = rfd::AsyncFileDialog::new().set_title(title).add_filter(filter, exts).set_file_name(name);
             if let Some(d) = dir {
                 dialog = dialog.set_directory(d);
             }
             if let Some(path) = dialog.save_file().await.map(|h| h.path().to_path_buf())
-                && let Err(msg) = docs::write_atomic(&path, &png.bytes)
+                && let Err(msg) = docs::write_atomic(&path, &bytes)
             {
                 let _ = this.update_in(cx, |this, window, cx| this.alert(title, &msg, window, cx, |_, _, _| {}));
             }
