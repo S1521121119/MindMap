@@ -68,11 +68,66 @@ pub fn validate_name(text: &str) -> Result<String, NameError> {
     }
 }
 
+/// TaskNode 的狀態；一般節點是 `None`。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum TaskState {
+    ToDo,
+    OnGoing,
+    Done,
+}
+
+impl TaskState {
+    /// Ctrl+T 的循環：To Do → On Going → Done → To Do。
+    pub fn next(self) -> TaskState {
+        match self {
+            TaskState::ToDo => TaskState::OnGoing,
+            TaskState::OnGoing => TaskState::Done,
+            TaskState::Done => TaskState::ToDo,
+        }
+    }
+
+    /// 檔案裡 `"type"` 的值。
+    pub fn key(self) -> &'static str {
+        match self {
+            TaskState::ToDo => "to-do",
+            TaskState::OnGoing => "on-going",
+            TaskState::Done => "done",
+        }
+    }
+
+    pub fn from_key(text: &str) -> Option<TaskState> {
+        match text {
+            "to-do" => Some(TaskState::ToDo),
+            "on-going" => Some(TaskState::OnGoing),
+            "done" => Some(TaskState::Done),
+            _ => None,
+        }
+    }
+
+    /// 由直屬 TaskNode 子節點推算：全部 Done → Done；全部 To Do → To Do；其他 → On Going。
+    pub fn derive(states: impl IntoIterator<Item = TaskState>) -> Option<TaskState> {
+        let (mut any, mut all_done, mut all_todo) = (false, true, true);
+        for s in states {
+            any = true;
+            all_done &= s == TaskState::Done;
+            all_todo &= s == TaskState::ToDo;
+        }
+        any.then_some(if all_done {
+            TaskState::Done
+        } else if all_todo {
+            TaskState::ToDo
+        } else {
+            TaskState::OnGoing
+        })
+    }
+}
+
 /// 一棵子樹的獨立快照，用來複製（貼上、拖曳複製、剪貼簿）。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Subtree {
     pub name: String,
     pub uid: Option<Uid>,
+    pub task: Option<TaskState>,
     pub children: Vec<Subtree>,
 }
 
@@ -80,6 +135,7 @@ pub struct Subtree {
 struct Node {
     uid: Option<Uid>,
     name: String,
+    task: Option<TaskState>,
     parent: Option<NodeId>,
     children: Vec<NodeId>,
     by_name: HashMap<String, NodeId>,
@@ -103,6 +159,7 @@ impl Tree {
             nodes: vec![Node {
                 uid: None,
                 name: String::new(),
+                task: None,
                 parent: None,
                 children: Vec::new(),
                 by_name: HashMap::new(),
@@ -142,6 +199,72 @@ impl Tree {
 
     pub fn has_children(&self, id: NodeId) -> bool {
         !self.node(id).children.is_empty()
+    }
+
+    // ---- TaskNode ----
+
+    pub fn task(&self, id: NodeId) -> Option<TaskState> {
+        self.node(id).task
+    }
+
+    pub fn set_task(&mut self, id: NodeId, task: Option<TaskState>) {
+        if id != ROOT {
+            self.node_mut(id).task = task;
+        }
+    }
+
+    /// 直屬子節點裡的 TaskNode 狀態。
+    pub fn task_children(&self, id: NodeId) -> impl Iterator<Item = TaskState> + '_ {
+        self.children(id).iter().filter_map(|&c| self.task(c))
+    }
+
+    pub fn has_task_children(&self, id: NodeId) -> bool {
+        self.task_children(id).next().is_some()
+    }
+
+    /// 可以用 Ctrl+T 或勾選框切換：是 TaskNode，而且沒有 TaskNode 子節點。
+    pub fn task_toggleable(&self, id: NodeId) -> bool {
+        self.task(id).is_some() && !self.has_task_children(id)
+    }
+
+    /// 由直屬 TaskNode 子節點推算的狀態；沒有 TaskNode 子節點時是 None。
+    pub fn derived_task(&self, id: NodeId) -> Option<TaskState> {
+        TaskState::derive(self.task_children(id))
+    }
+
+    /// 從 `start` 往上推算：遇到第一個不是 TaskNode 的節點就停。
+    /// `set` 收到每個要改的節點與新狀態（由呼叫端決定要不要記錄）。
+    pub fn cascade_from(
+        &mut self,
+        start: NodeId,
+        set: &mut dyn FnMut(&mut Tree, NodeId, TaskState),
+    ) {
+        let mut cur = start;
+        while cur != ROOT && self.task(cur).is_some() {
+            if let Some(d) = self.derived_task(cur)
+                && self.task(cur) != Some(d)
+            {
+                set(self, cur, d);
+            }
+            match self.parent(cur) {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+    }
+
+    /// `id` 與子孫裡有 TaskNode 子節點的 TaskNode 一律改成推算值（由下往上）。不記錄歷史。
+    pub fn recompute_tasks(&mut self, id: NodeId) {
+        let mut all = vec![id];
+        all.extend(self.descendants(id));
+        for &n in all.iter().rev() {
+            if n != ROOT
+                && self.task(n).is_some()
+                && let Some(d) = self.derived_task(n)
+            {
+                self.node_mut(n).task = Some(d);
+            }
+        }
     }
 
     /// 樹根為 0，第一層為 1。脫離的節點以它所在的片段計算。
@@ -278,6 +401,7 @@ impl Tree {
         self.nodes.push(Node {
             uid: Some(uid),
             name,
+            task: None,
             parent: None,
             children: Vec::new(),
             by_name: HashMap::new(),
@@ -366,6 +490,7 @@ impl Tree {
         Subtree {
             name: self.name(id).to_string(),
             uid: self.uid(id),
+            task: self.task(id),
             children: self
                 .children(id)
                 .iter()
@@ -395,6 +520,7 @@ impl Tree {
             map.push((src, uid));
         }
         let id = self.new_node(name, uid);
+        self.node_mut(id).task = source.task;
         for child in &source.children {
             // 來源本身同層唯一；剪貼簿第一層之外也一樣，保險起見仍避開同名。
             let child_name = self.unique_child_name(id, &child.name);
@@ -416,6 +542,7 @@ impl Tree {
         fn build(tree: &mut Tree, parent: NodeId, s: &Subtree) {
             let name = tree.unique_child_name(parent, &s.name);
             let id = tree.new_node(name, s.uid.unwrap_or_else(Uid::random));
+            tree.set_task(id, s.task);
             let end = tree.children(parent).len();
             tree.attach_at(parent, end, id);
             for c in &s.children {
@@ -426,6 +553,61 @@ impl Tree {
             build(&mut tree, ROOT, r);
         }
         tree
+    }
+
+    /// 選取項目的匯出範圍：從各節點的最近共同祖先開始，只保留通往各節點的路徑，
+    /// 以及各節點的整個子樹（保留 uid 與原本的順序）。共同祖先是樹根時，第一層可能有多個節點。
+    /// 回傳新樹與「原節點 → 新節點」的對照。
+    pub fn selection_subtree(&self, nodes: &[NodeId]) -> (Tree, HashMap<NodeId, NodeId>) {
+        let mut out = Tree::new();
+        let mut map = HashMap::new();
+        let tops = self.top_level(nodes);
+        let paths: Vec<Vec<NodeId>> = tops.iter().map(|&t| self.full_path(t)).collect();
+        let Some(first) = paths.first() else {
+            return (out, map);
+        };
+        // 共同前綴的長度；最後一個就是最近共同祖先。
+        let common = paths.iter().fold(first.len(), |k, p| {
+            k.min(first.iter().zip(p).take_while(|(a, b)| a == b).count())
+        });
+        let mut keep: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+        for (path, &top) in paths.iter().zip(&tops) {
+            keep.extend(&path[common.saturating_sub(1)..]);
+            keep.extend(self.descendants(top));
+        }
+        fn copy(
+            src: &Tree,
+            out: &mut Tree,
+            map: &mut HashMap<NodeId, NodeId>,
+            keep: &std::collections::HashSet<NodeId>,
+            parent: NodeId,
+            n: NodeId,
+        ) {
+            let id = out.new_node(
+                src.name(n).to_string(),
+                src.uid(n).unwrap_or_else(Uid::random),
+            );
+            out.set_task(id, src.task(n));
+            let end = out.children(parent).len();
+            out.attach_at(parent, end, id);
+            map.insert(n, id);
+            for &c in src.children(n).iter().filter(|c| keep.contains(c)) {
+                copy(src, out, map, keep, id, c);
+            }
+        }
+        let starts: Vec<NodeId> = if common == 0 {
+            self.children(ROOT)
+                .iter()
+                .copied()
+                .filter(|c| keep.contains(c))
+                .collect()
+        } else {
+            vec![first[common - 1]]
+        };
+        for n in starts {
+            copy(self, &mut out, &mut map, &keep, ROOT, n);
+        }
+        (out, map)
     }
 
     /// 「頂層節點」：祖先也在清單裡的拿掉，保留原順序；也拿掉不在樹裡的與重複的。
@@ -460,6 +642,74 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shape(tree: &Tree, id: NodeId) -> String {
+        let kids: Vec<String> = tree.children(id).iter().map(|&c| shape(tree, c)).collect();
+        if kids.is_empty() {
+            tree.name(id).to_string()
+        } else {
+            format!("{}({})", tree.name(id), kids.join(","))
+        }
+    }
+
+    #[test]
+    fn selection_subtree_starts_at_common_ancestor() {
+        let mut t = Tree::new();
+        let x1 = t.add_path(&["R", "A", "X", "X1"]).unwrap();
+        let y = t.add_path(&["R", "A", "Y"]).unwrap();
+        t.add_path(&["R", "A", "Z"]);
+        let b1 = t.add_path(&["R", "B", "B1"]).unwrap();
+        let s = t.add_path(&["S"]).unwrap();
+        let x = t.parent(x1).unwrap();
+        let a = t.parent(x).unwrap();
+        let sub = |ids: &[NodeId]| shape(&t.selection_subtree(ids).0, ROOT);
+        // 單一節點：就是它的子樹。
+        assert_eq!(sub(&[x]), "(X(X1))");
+        // 同一個父節點：從父節點開始，不含沒選的兄弟 Z。
+        assert_eq!(sub(&[x, y]), "(A(X(X1),Y))");
+        // 祖先與子孫都選時只算頂層。
+        assert_eq!(sub(&[a, x1]), "(A(X(X1),Y,Z))");
+        // 跨分支：從 R 開始，只保留路徑。
+        assert_eq!(sub(&[y, b1]), "(R(A(Y),B(B1)))");
+        // 沒有共同祖先：第一層有多個節點。
+        assert_eq!(sub(&[b1, s]), "(R(B(B1)),S)");
+        assert_eq!(sub(&[]), "");
+        let (out, map) = t.selection_subtree(&[x, y]);
+        assert_eq!(out.uid(map[&y]), t.uid(y));
+    }
+
+    #[test]
+    fn derive_and_cascade_stop_at_normal_node() {
+        use TaskState::*;
+        assert_eq!(TaskState::derive([Done, Done]), Some(Done));
+        assert_eq!(TaskState::derive([ToDo, ToDo]), Some(ToDo));
+        assert_eq!(TaskState::derive([ToDo, Done]), Some(OnGoing));
+        assert_eq!(TaskState::derive([]), None);
+        assert_eq!(ToDo.next().next().next(), ToDo);
+
+        let mut t = Tree::new();
+        let leaf = t.add_path(&["N", "P", "L"]).unwrap();
+        let other = t.add_path(&["N", "P", "M"]).unwrap();
+        let p = t.parent(leaf).unwrap();
+        let n = t.parent(p).unwrap();
+        t.set_task(p, Some(ToDo));
+        t.set_task(leaf, Some(Done));
+        t.set_task(other, Some(Done));
+        assert!(!t.task_toggleable(p) && t.task_toggleable(leaf));
+        let mut changed = Vec::new();
+        t.cascade_from(p, &mut |t, id, s| {
+            changed.push(id);
+            t.set_task(id, Some(s));
+        });
+        assert_eq!(changed, [p]);
+        assert_eq!(t.task(p), Some(Done));
+        // 一般祖先不被改。
+        assert_eq!(t.task(n), None);
+        // 一般子節點不算。
+        t.add_path(&["N", "P", "X"]);
+        assert_eq!(t.derived_task(p), Some(Done));
+        assert_eq!(t.snapshot(p).children[0].task, Some(Done));
+    }
 
     #[test]
     fn uid_roundtrip_and_validation() {

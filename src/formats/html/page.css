@@ -62,6 +62,26 @@ ul { list-style: none; margin: 0; padding: 0; }
 .open > .label > .exp::before { left: 4px; top: 3px; transform: rotate(45deg); }
 .exp:hover { border-color: var(--accent); background: var(--sel-bg); }
 
+/* TaskNode 勾選框（唯讀）：To Do 空框、On Going 藍底白橫線、Done 藍底白勾 */
+.check {
+  position: relative; flex: none; box-sizing: border-box; width: 13px; height: 13px;
+  border: 1px solid #626262; border-radius: 2.5px; background: #f3f3f3;
+}
+.check.on-going, .check.done { border-color: #005fb8; background: #005fb8; }
+.check.on-going::before {
+  content: ""; position: absolute; left: 2.5px; right: 2.5px; top: 4.75px; height: 1.5px;
+  background: #fff; border-radius: 1px;
+}
+.check.done::before {
+  content: ""; position: absolute; left: 3.5px; top: 1px; width: 3px; height: 6px;
+  border: solid #fff; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg);
+}
+/* 推算父節點（狀態由待辦子節點決定）：外框款，白底藍框、藍色記號 */
+.check.derived { border-color: #005fb8; background: #fff; }
+.check.derived::before { background: #005fb8; }
+.check.done.derived::before { background: none; border-color: #005fb8; }
+.done-text { color: #808080; text-decoration: line-through; }
+
 .doc-icon {
   flex: none; width: 13px; height: 16px; padding: 3px 2px; cursor: pointer;
   border: 1.5px solid var(--muted); border-radius: 2px; background: transparent content-box;

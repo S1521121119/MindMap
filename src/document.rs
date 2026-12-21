@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::history::{History, MoveRec, Step};
-use crate::tree::{NameError, NodeId, ROOT, Subtree, Tree, Uid, validate_name};
+use crate::history::{History, MoveRec, Step, TaskChange};
+use crate::tree::{NameError, NodeId, ROOT, Subtree, TaskState, Tree, Uid, validate_name};
 
 pub const ROOT_NAME: &str = "Root";
 pub const UNTITLED: &str = "未命名";
@@ -19,6 +19,8 @@ pub enum EditAction {
     Move,
     Group,
     CancelGroup,
+    /// 切換待辦狀態或節點樣式。
+    Task,
     Undo,
     Redo,
 }
@@ -56,6 +58,8 @@ impl Document {
         csv_source: Option<PathBuf>,
     ) -> Self {
         let mut selection = None;
+        // 檔案裡的推算狀態不可靠（手改 JSON），一律以子節點推算為準。
+        tree.recompute_tasks(ROOT);
         if tree.is_empty() {
             let root = tree.new_node(ROOT_NAME.into(), Uid::random());
             tree.attach_at(ROOT, 0, root);
@@ -133,20 +137,159 @@ impl Document {
     // ---- 編輯動作 ----
 
     pub fn insert(&mut self, parent: NodeId, position: usize, name: &str) -> Option<TreeEdited> {
+        self.insert_with(parent, position, name, None)
+    }
+
+    /// 插入新節點；`task` 是新節點的 TaskNode 狀態（新增兄弟時繼承參考節點）。
+    pub fn insert_with(
+        &mut self,
+        parent: NodeId,
+        position: usize,
+        name: &str,
+        task: Option<TaskState>,
+    ) -> Option<TreeEdited> {
         if !self.parent_ok(parent) {
             return None;
         }
         let name = validate_name(name).ok()?;
         let name = self.tree.unique_child_name(parent, &name);
         let id = self.tree.new_node(name, Uid::random());
+        self.tree.set_task(id, task);
         let pos = position.min(self.tree.children(parent).len());
         self.tree.attach_at(parent, pos, id);
-        self.history.record(Step::Structure {
-            parent,
-            items: vec![(pos, id)],
-            inserted: true,
-        });
+        self.record_with_cascade(
+            Step::Structure {
+                parent,
+                items: vec![(pos, id)],
+                inserted: true,
+            },
+            &[parent],
+        );
         Some(self.edited(EditAction::Insert, vec![id], Some(id)))
+    }
+
+    // ---- TaskNode ----
+
+    /// 改一個節點的狀態並記進 `changes`（同一個節點只留最早的 before）。
+    fn track(&mut self, changes: &mut Vec<TaskChange>, node: NodeId, after: Option<TaskState>) {
+        track(&mut self.tree, changes, node, after);
+    }
+
+    /// 從每個起點往上連動，回傳改到的節點。
+    fn cascade(&mut self, starts: &[NodeId], changes: &mut Vec<TaskChange>) {
+        for &s in starts {
+            if s == ROOT || !self.tree.contains(s) {
+                continue;
+            }
+            self.tree
+                .cascade_from(s, &mut |t, id, st| track(t, changes, id, Some(st)));
+        }
+    }
+
+    /// 記一步結構異動；有連動時和它的狀態快照合成同一步。
+    fn record_with_cascade(&mut self, step: Step, starts: &[NodeId]) {
+        let mut changes = Vec::new();
+        self.cascade(starts, &mut changes);
+        changes.retain(|c| c.before != c.after);
+        if changes.is_empty() {
+            self.history.record(step);
+            return;
+        }
+        self.history.begin();
+        self.history.record(step);
+        self.history.record(Step::SetTask {
+            targets: Vec::new(),
+            changes,
+        });
+        self.history.end();
+    }
+
+    /// 依前序排好、去掉不在樹裡與重複的。
+    fn in_tree_order(&self, nodes: &[NodeId]) -> Vec<NodeId> {
+        let order = self.tree.preorder_index();
+        let mut list: Vec<NodeId> = nodes
+            .iter()
+            .copied()
+            .filter(|n| order.contains_key(n))
+            .collect();
+        list.sort_by_key(|n| order[n]);
+        list.dedup();
+        list
+    }
+
+    /// Ctrl+T 有沒有可以切換的節點。
+    pub fn can_toggle_task(&self, nodes: &[NodeId]) -> bool {
+        nodes
+            .iter()
+            .any(|&n| self.tree.contains(n) && self.tree.task_toggleable(n))
+    }
+
+    /// Ctrl+T：只切換沒有 TaskNode 子節點的 TaskNode，統一成第一個（依樹的順序）的下一個狀態。
+    pub fn toggle_task(&mut self, nodes: &[NodeId]) -> Option<TreeEdited> {
+        let list = self.in_tree_order(nodes);
+        let targets: Vec<NodeId> = list
+            .iter()
+            .copied()
+            .filter(|&n| self.tree.task_toggleable(n))
+            .collect();
+        let next = self.tree.task(*targets.first()?)?.next();
+        let mut changes = Vec::new();
+        for &t in &targets {
+            self.track(&mut changes, t, Some(next));
+        }
+        let parents: Vec<NodeId> = targets
+            .iter()
+            .filter_map(|&t| self.tree.parent(t))
+            .collect();
+        self.cascade(&parents, &mut changes);
+        self.finish_task(targets, changes, list)
+    }
+
+    /// Ctrl+Shift+T：切換節點樣式。第一個（依樹的順序）是一般節點時，選取中的一般節點都變成 TaskNode
+    /// （有 TaskNode 子節點的用推算值，否則 To Do；原本是 TaskNode 的不動）；否則選取中的 TaskNode 都變回一般節點。
+    pub fn toggle_kind(&mut self, nodes: &[NodeId]) -> Option<TreeEdited> {
+        let list = self.in_tree_order(nodes);
+        let to_task = self.tree.task(*list.first()?).is_none();
+        let targets: Vec<NodeId> = list
+            .iter()
+            .copied()
+            .filter(|&n| self.tree.task(n).is_none() == to_task)
+            .collect();
+        let mut changes = Vec::new();
+        if to_task {
+            for &t in &targets {
+                self.track(&mut changes, t, Some(TaskState::ToDo));
+            }
+            // 由下往上推算，子節點先定好。
+            for &t in targets.iter().rev() {
+                self.cascade(&[t], &mut changes);
+            }
+        } else {
+            for &t in &targets {
+                self.track(&mut changes, t, None);
+            }
+            let parents: Vec<NodeId> = targets
+                .iter()
+                .filter_map(|&t| self.tree.parent(t))
+                .collect();
+            self.cascade(&parents, &mut changes);
+        }
+        self.finish_task(targets, changes, list)
+    }
+
+    fn finish_task(
+        &mut self,
+        targets: Vec<NodeId>,
+        mut changes: Vec<TaskChange>,
+        nodes: Vec<NodeId>,
+    ) -> Option<TreeEdited> {
+        changes.retain(|c| c.before != c.after);
+        if changes.is_empty() {
+            return None;
+        }
+        self.history.record(Step::SetTask { targets, changes });
+        let sel = self.selection();
+        Some(self.edited(EditAction::Task, nodes, sel))
     }
 
     pub fn create_child(&mut self, leaf: NodeId, name: &str) -> Option<TreeEdited> {
@@ -191,6 +334,8 @@ impl Document {
         for (i, s) in sources.iter().enumerate() {
             let name = self.tree.unique_child_name(parent, &s.name);
             let (id, m) = self.tree.insert_copy_at(parent, start + i, s, name);
+            // 外部剪貼簿的推算狀態可能不一致：新節點本身不必記錄，復原時整個拿掉。
+            self.tree.recompute_tasks(id);
             items.push((start + i, id));
             map.extend(m);
         }
@@ -204,11 +349,14 @@ impl Document {
                     .find(|&n| self.tree.uid(n) == Some(copy))
             })
             .or(nodes.first().copied());
-        self.history.record(Step::Structure {
-            parent,
-            items,
-            inserted: true,
-        });
+        self.record_with_cascade(
+            Step::Structure {
+                parent,
+                items,
+                inserted: true,
+            },
+            &[parent],
+        );
         Some((self.edited(EditAction::Paste, nodes, focus), map))
     }
 
@@ -259,6 +407,16 @@ impl Document {
                 inserted: true,
             });
             select = Some(root);
+        }
+        let parents: Vec<NodeId> = groups.iter().map(|(p, _)| *p).collect();
+        let mut changes = Vec::new();
+        self.cascade(&parents, &mut changes);
+        changes.retain(|c| c.before != c.after);
+        if !changes.is_empty() {
+            self.history.record(Step::SetTask {
+                targets: Vec::new(),
+                changes,
+            });
         }
         self.history.end();
         Some(self.edited(EditAction::Delete, tops, select))
@@ -329,7 +487,9 @@ impl Document {
             r.to_index = insert_at + i;
             r.to_name = name;
         }
-        self.history.record(Step::Move(recs));
+        let mut starts: Vec<NodeId> = recs.iter().map(|r| r.from_parent).collect();
+        starts.push(parent);
+        self.record_with_cascade(Step::Move(recs), &starts);
         let select = primary
             .filter(|&p| self.tree.contains(p))
             .or(tops.first().copied());
@@ -394,13 +554,18 @@ impl Document {
             r.to_index = i;
             r.to_name = n;
         }
-        self.history.record(Step::Wrap {
-            group,
-            parent: p,
-            index: group_index,
-            name: group_name,
-            recs,
-        });
+        let mut starts: Vec<NodeId> = recs.iter().map(|r| r.from_parent).collect();
+        starts.push(p);
+        self.record_with_cascade(
+            Step::Wrap {
+                group,
+                parent: p,
+                index: group_index,
+                name: group_name,
+                recs,
+            },
+            &starts,
+        );
         Ok(Some(self.edited(
             EditAction::Group,
             vec![group],
@@ -415,14 +580,14 @@ impl Document {
             return None;
         }
         let current = self.tree.name(group).to_string();
-        let fresh = matches!(self.history.last_mut(), Some(Step::Wrap { group: g, name: n, .. }) if *g == group && *n == current);
+        let fresh = matches!(self.history.last_wrap_mut(), Some(Step::Wrap { group: g, name: n, .. }) if *g == group && *n == current);
         if !fresh {
             return self.rename(group, &name);
         }
         let parent = self.tree.parent(group)?;
         let new = self.tree.unique_child_name(parent, &name);
         self.tree.rename(group, new.clone());
-        if let Some(Step::Wrap { name: n, .. }) = self.history.last_mut() {
+        if let Some(Step::Wrap { name: n, .. }) = self.history.last_wrap_mut() {
             *n = new;
         }
         Some(self.edited(EditAction::Rename, vec![group], Some(group)))
@@ -430,9 +595,7 @@ impl Document {
 
     /// 只在最新一步是 Wrap 時有效：復原它，不放進重做清單。
     pub fn cancel_group(&mut self) -> Option<TreeEdited> {
-        if !matches!(self.history.last_mut(), Some(Step::Wrap { .. })) {
-            return None;
-        }
+        self.history.last_wrap_mut()?;
         let r = self.history.discard_last(&mut self.tree)?;
         Some(self.edited(EditAction::CancelGroup, r.nodes, r.focus))
     }
@@ -473,6 +636,19 @@ impl Document {
         }
         None
     }
+}
+
+/// 改一個節點的狀態並記進 `changes`（同一個節點只留最早的 before）。
+fn track(tree: &mut Tree, changes: &mut Vec<TaskChange>, node: NodeId, after: Option<TaskState>) {
+    match changes.iter_mut().find(|c| c.node == node) {
+        Some(c) => c.after = after,
+        None => changes.push(TaskChange {
+            node,
+            before: tree.task(node),
+            after,
+        }),
+    }
+    tree.set_task(node, after);
 }
 
 #[cfg(test)]
@@ -622,5 +798,115 @@ mod tests {
         assert_eq!(d.last_child_of(i3), Some(i5));
         d.delete(&[i5]).unwrap();
         assert_ne!(d.last_child_of(i3), Some(i5));
+    }
+
+    use TaskState::*;
+
+    #[test]
+    fn ctrl_t_cycles_only_toggleable_task_nodes() {
+        let (mut d, [root, i1, i2, i3, i4, i5]) = test_doc();
+        // 一般節點不動作。
+        assert!(!d.can_toggle_task(&[i1]));
+        assert!(d.toggle_task(&[i1]).is_none());
+        d.toggle_kind(&[i1]).unwrap();
+        assert_eq!(d.tree().task(i1), Some(ToDo));
+        for want in [OnGoing, Done, ToDo] {
+            d.toggle_task(&[i1]).unwrap();
+            assert_eq!(d.tree().task(i1), Some(want));
+        }
+        assert!(d.dirty);
+        // 多選：略過一般節點，以第一個可切換節點的下一個狀態為準。
+        d.toggle_kind(&[i2]).unwrap();
+        d.toggle_task(&[i2]).unwrap();
+        assert_eq!(d.tree().task(i2), Some(OnGoing));
+        d.toggle_task(&[i5, i2, i1, i4]).unwrap();
+        assert_eq!(
+            (d.tree().task(i1), d.tree().task(i2), d.tree().task(i4)),
+            (Some(OnGoing), Some(OnGoing), None)
+        );
+        // 一次切換算一步。
+        d.undo().unwrap();
+        assert_eq!(
+            (d.tree().task(i1), d.tree().task(i2)),
+            (Some(ToDo), Some(OnGoing))
+        );
+        let _ = (root, i3);
+    }
+
+    #[test]
+    fn toggle_kind_derives_parent_and_keeps_existing_states() {
+        let (mut d, [root, _, _, i3, i4, i5]) = test_doc();
+        d.toggle_kind(&[i4, i5]).unwrap();
+        d.toggle_task(&[i4]).unwrap();
+        d.toggle_task(&[i4]).unwrap();
+        assert_eq!(d.tree().task(i4), Some(Done));
+        // 一般父節點變 TaskNode：立刻推算；子節點原本的狀態不被洗掉。
+        d.toggle_kind(&[i3, i4]).unwrap();
+        assert_eq!(d.tree().task(i3), Some(OnGoing));
+        assert_eq!(d.tree().task(i4), Some(Done));
+        // 推算出來的父節點不能 Ctrl+T，但能變回一般節點。
+        assert!(!d.can_toggle_task(&[i3]));
+        assert!(d.toggle_task(&[i3]).is_none());
+        d.toggle_task(&[i5]).unwrap();
+        d.toggle_task(&[i5]).unwrap();
+        assert_eq!(d.tree().task(i3), Some(Done));
+        // 第一個是 TaskNode：全部變回一般節點，包含推算父節點。
+        d.toggle_kind(&[i3, i5]).unwrap();
+        assert_eq!((d.tree().task(i3), d.tree().task(i5)), (None, None));
+        assert_eq!(d.tree().task(i4), Some(Done));
+        let _ = root;
+    }
+
+    #[test]
+    fn cascade_after_structure_edits_undoes_exactly() {
+        let (mut d, [root, i1, _, i3, i4, i5]) = test_doc();
+        // i3 是手動 Done 的 TaskNode（底下只有一般子節點）。
+        d.toggle_kind(&[i3]).unwrap();
+        d.toggle_task(&[i3]).unwrap();
+        d.toggle_task(&[i3]).unwrap();
+        assert_eq!(d.tree().task(i3), Some(Done));
+        // 貼入 To Do 子節點：i3 變推算的 To Do；復原回到 Done。
+        let mut snap = d.tree().snapshot(i1);
+        snap.task = Some(ToDo);
+        d.paste(i3, 0, &[snap], None).unwrap();
+        assert_eq!(d.tree().task(i3), Some(ToDo));
+        d.undo().unwrap();
+        assert_eq!(d.tree().task(i3), Some(Done));
+        d.redo().unwrap();
+        assert_eq!(d.tree().task(i3), Some(ToDo));
+        d.undo().unwrap();
+        // 新增兄弟繼承：在 TaskNode 子節點旁插入 To Do，父節點跟著推算。
+        d.toggle_kind(&[i4]).unwrap();
+        d.toggle_task(&[i4]).unwrap();
+        d.toggle_task(&[i4]).unwrap();
+        assert_eq!(d.tree().task(i3), Some(Done));
+        d.insert_with(i3, 1, "new", Some(ToDo)).unwrap();
+        assert_eq!(d.tree().task(i3), Some(OnGoing));
+        d.undo().unwrap();
+        assert_eq!(d.tree().task(i3), Some(Done));
+        // 刪除最後一個 TaskNode 子節點：父節點保留最後的狀態，恢復成可以切換。
+        d.delete(&[i4]).unwrap();
+        assert_eq!(d.tree().task(i3), Some(Done));
+        assert!(d.can_toggle_task(&[i3]));
+        // 群組連動後仍可取消群組。
+        d.undo().unwrap();
+        d.toggle_task(&[i4]).unwrap();
+        assert_eq!(d.tree().task(i3), Some(ToDo));
+        d.group(&[i4], "G").unwrap();
+        assert_eq!(d.tree().task(i3), Some(ToDo));
+        d.cancel_group().unwrap();
+        assert_eq!(d.tree().parent(i4), Some(i3));
+        let _ = (root, i5);
+    }
+
+    #[test]
+    fn load_recomputes_derived_states() {
+        let mut t = Tree::new();
+        let a = t.add_path(&["P", "A"]).unwrap();
+        let p = t.parent(a).unwrap();
+        t.set_task(p, Some(ToDo));
+        t.set_task(a, Some(Done));
+        let d = Document::from_tree(t, None, UNTITLED.into(), None);
+        assert_eq!(d.tree().task(p), Some(Done));
     }
 }

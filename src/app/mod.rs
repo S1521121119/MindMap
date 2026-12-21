@@ -7,6 +7,7 @@ mod ime;
 mod menu;
 mod minimap;
 mod paint;
+mod recent;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -19,9 +20,9 @@ use gpui_kit::*;
 
 use crate::document::{Document, TreeEdited};
 use crate::formats::{csv, native, tree_text};
-use crate::interaction::{MindMap, Nav, PasteMode, PendingCut, Zone};
+use crate::interaction::{MindMap, Nav, PasteMode, PendingCut, Reorder, Zone};
 use crate::layout::{self, BoxKind, Layout, MovePreview, Rect};
-use crate::tree::{NodeId, ROOT, Subtree, normalize_name};
+use crate::tree::{NodeId, ROOT, Subtree, TaskState, normalize_name};
 use crate::{docs, layout::wrap};
 
 pub use menu::Cmd;
@@ -92,6 +93,8 @@ enum EditKind {
     Insert {
         parent: NodeId,
         position: usize,
+        /// 新節點的 TaskNode 狀態（新增兄弟時繼承參考節點）。
+        task: Option<TaskState>,
     },
     CreateChild {
         parent: NodeId,
@@ -153,6 +156,8 @@ enum Gesture {
 enum Icon {
     Expander(NodeId),
     Doc(NodeId),
+    /// TaskNode 的勾選框。
+    Check(NodeId),
 }
 
 /// 剪貼簿上一次寫入的內容（§12 D7 的替代做法：metadata 沒有時以文字比對）。
@@ -374,8 +379,13 @@ impl MapView {
         } else {
             "（無）".to_string()
         };
+        let filtered = if self.map.task_filter.is_all() {
+            ""
+        } else {
+            "    已篩選"
+        };
         format!(
-            "節點：{}    層數：{}    選取：{}",
+            "節點：{}    層數：{}    選取：{}{filtered}",
             tree.node_count(),
             tree.height(),
             sel
@@ -539,7 +549,11 @@ impl MapView {
         let doc = &mut self.map.doc;
         let edited = match &session.kind {
             _ if !valid => None,
-            EditKind::Insert { parent, position } => doc.insert(*parent, *position, &text),
+            EditKind::Insert {
+                parent,
+                position,
+                task,
+            } => doc.insert_with(*parent, *position, &text, *task),
             EditKind::CreateChild { parent } => doc.create_child(*parent, &text),
             EditKind::Rename(n) => doc.rename(*n, &text),
             EditKind::Group { group, .. } => doc.name_group(*group, &text),
@@ -664,6 +678,18 @@ impl MapView {
         }
     }
 
+    /// 切換待辦狀態／節點樣式的對象：target 在多選裡（或沒有 target 而有多選）時是全部多選
+    /// （不只頂層，推算父節點和它的子節點可以一起選），否則是 target 或選取節點。
+    pub(super) fn task_objects(&self, target: Option<NodeId>) -> Vec<NodeId> {
+        let marks = self.map.marks();
+        match target {
+            Some(t) if self.map.is_marked(t) => marks,
+            Some(t) => vec![t],
+            None if !marks.is_empty() => marks,
+            None => self.map.selection().into_iter().collect(),
+        }
+    }
+
     pub fn run(
         &mut self,
         cmd: Cmd,
@@ -684,13 +710,32 @@ impl MapView {
             Cmd::Open => self.open_dialog(window, cx),
             Cmd::Save => self.save(false, window, cx, |_, _, _, _| {}),
             Cmd::SaveAs => self.save(true, window, cx, |_, _, _, _| {}),
+            Cmd::OpenRecent(i) => {
+                if let Some(path) = recent::load().into_iter().nth(i) {
+                    self.confirm_unsaved(window, cx, move |this, window, cx| {
+                        this.load_path(&path, window, cx)
+                    });
+                }
+            }
+            Cmd::ClearRecent => recent::clear(),
             Cmd::Exit => self.close_window(window, cx),
             Cmd::Import => self.import(window, cx),
-            Cmd::ExportCsv => self.export_csv(window, cx),
-            Cmd::ExportText => self.export_text(window, cx),
-            Cmd::ExportImage => self.export_image(true, window, cx),
-            Cmd::ExportHtml => self.export_html(window, cx),
-            Cmd::SaveImage => self.export_image(false, window, cx),
+            Cmd::ExportCsv => self.export_csv(None, window, cx),
+            Cmd::ExportText => self.export_text(None, window, cx),
+            Cmd::ExportImage => self.export_image(true, None, window, cx),
+            Cmd::ExportHtml => self.export_html(None, window, cx),
+            Cmd::ExportSelection(kind) => {
+                let part = Some(self.objects(target)).filter(|n| !n.is_empty());
+                if part.is_some() {
+                    match kind {
+                        menu::Export::Text => self.export_text(part, window, cx),
+                        menu::Export::Csv => self.export_csv(part, window, cx),
+                        menu::Export::Image => self.export_image(true, part, window, cx),
+                        menu::Export::Html => self.export_html(part, window, cx),
+                    }
+                }
+            }
+            Cmd::SaveImage => self.export_image(false, None, window, cx),
             Cmd::Undo | Cmd::Redo => {
                 let e = if cmd == Cmd::Undo {
                     self.map.doc.undo()
@@ -710,6 +755,16 @@ impl MapView {
             }
             Cmd::CopyPath => self.copy_path(target, cx),
             Cmd::Paste(mode) => self.paste(mode, target, window, cx),
+            Cmd::Reorder(how) => {
+                let primary = self.map.selection();
+                let e = self
+                    .map
+                    .reorder_target(how)
+                    .and_then(|(nodes, parent, pos)| {
+                        self.map.doc.move_nodes(&nodes, parent, pos, primary)
+                    });
+                self.after_edit(e, window, cx);
+            }
             Cmd::Delete => self.delete(target, window, cx),
             Cmd::SelectAll => {
                 self.map.select_all();
@@ -726,8 +781,20 @@ impl MapView {
                 let parent = self.map.doc.tree().parent(r).unwrap_or(ROOT);
                 let n = self.map.doc.tree().sibling_number(r);
                 let position = if cmd == Cmd::InsertAfter { n } else { n - 1 };
+                // 參考節點是 TaskNode 時，新兄弟是 To Do。
+                let task = self.map.doc.tree().task(r).map(|_| TaskState::ToDo);
                 self.map.placeholder = Some((parent, position));
-                self.start_edit(EditKind::Insert { parent, position }, "", false, window, cx);
+                self.start_edit(
+                    EditKind::Insert {
+                        parent,
+                        position,
+                        task,
+                    },
+                    "",
+                    false,
+                    window,
+                    cx,
+                );
             }
             Cmd::InsertChild => {
                 let Some(r) = self.subject(target) else {
@@ -745,6 +812,7 @@ impl MapView {
                         EditKind::Insert {
                             parent: r,
                             position: kids.len(),
+                            task: None,
                         },
                         "",
                         false,
@@ -784,6 +852,18 @@ impl MapView {
                     );
                 }
             }
+            Cmd::ToggleTask | Cmd::ToggleKind => {
+                let nodes = self.task_objects(target);
+                let doc = &mut self.map.doc;
+                let e = if cmd == Cmd::ToggleTask {
+                    doc.toggle_task(&nodes)
+                } else {
+                    doc.toggle_kind(&nodes)
+                };
+                if e.is_some() {
+                    self.after_edit(e, window, cx);
+                }
+            }
             Cmd::OpenDoc => {
                 if let Some(n) = self.subject(target) {
                     self.open_doc(n, window, cx);
@@ -812,6 +892,26 @@ impl MapView {
             Cmd::ToggleChildCount => {
                 self.map.show_child_count = !self.map.show_child_count;
                 self.relayout(window);
+                cx.notify();
+            }
+            Cmd::ShowAllTasks | Cmd::HideAllTasks | Cmd::ToggleTaskFilter(_) => {
+                let f = &mut self.map.task_filter;
+                match cmd {
+                    Cmd::ToggleTaskFilter(TaskState::ToDo) => f.todo = !f.todo,
+                    Cmd::ToggleTaskFilter(TaskState::OnGoing) => f.ongoing = !f.ongoing,
+                    Cmd::ToggleTaskFilter(TaskState::Done) => f.done = !f.done,
+                    Cmd::HideAllTasks => {
+                        *f = crate::layout::TaskFilter {
+                            todo: false,
+                            ongoing: false,
+                            done: false,
+                        }
+                    }
+                    _ => *f = Default::default(),
+                }
+                self.map.reset_digits();
+                self.relayout(window);
+                self.ensure_selection_visible(window);
                 cx.notify();
             }
             Cmd::ZoomIn | Cmd::ZoomOut => {
@@ -962,9 +1062,9 @@ impl MapView {
         let dest = match target {
             Some(t) => {
                 let tree = self.map.doc.tree();
-                match mode {
-                    PasteMode::Child => (!tree.has_children(t)).then_some((t, 0)),
-                    _ => {
+                match mode.child_position(tree, t) {
+                    Some(position) => Some((t, position)),
+                    None => {
                         let n = tree.sibling_number(t);
                         tree.parent(t)
                             .map(|p| (p, if mode == PasteMode::After { n } else { n - 1 }))
@@ -1161,6 +1261,9 @@ impl MapView {
         }
         if let Some(n) = l.hit_doc_icon(x, y) {
             return (Some(n), Some(Icon::Doc(n)));
+        }
+        if let Some(n) = l.hit_check(x, y) {
+            return (Some(n), Some(Icon::Check(n)));
         }
         let node = l
             .hit_box(x, y)
@@ -1486,6 +1589,13 @@ impl MapView {
                             self.open_doc(n, window, cx);
                         }
                     }
+                    // 規則同 Ctrl+T，只切換這一個節點；推算父節點點了沒反應。
+                    Some(Icon::Check(n)) => {
+                        let e = self.map.doc.toggle_task(&[n]);
+                        if e.is_some() {
+                            self.after_edit(e, window, cx);
+                        }
+                    }
                     None => match node {
                         Some(n) if ctrl => self.map.toggle_mark(n),
                         Some(n) => {
@@ -1620,7 +1730,7 @@ impl MapView {
     fn open_context_menu(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
         let (node, icon) = self.graph_hit(pos);
         let node = node.or(match icon {
-            Some(Icon::Expander(n) | Icon::Doc(n)) => Some(n),
+            Some(Icon::Expander(n) | Icon::Doc(n) | Icon::Check(n)) => Some(n),
             None => None,
         });
         let (x, y) = self.to_graph(pos);
@@ -1878,12 +1988,19 @@ impl MapView {
             ("v", true, false, false) => Some(Cmd::Paste(PasteMode::After)),
             ("v", true, true, false) => Some(Cmd::Paste(PasteMode::Before)),
             ("v", true, false, true) => Some(Cmd::Paste(PasteMode::Child)),
+            ("v", true, true, true) => Some(Cmd::Paste(PasteMode::ChildFirst)),
+            ("up", false, false, true) => Some(Cmd::Reorder(Reorder::Up)),
+            ("down", false, false, true) => Some(Cmd::Reorder(Reorder::Down)),
+            ("home", false, false, true) => Some(Cmd::Reorder(Reorder::Top)),
+            ("end", false, false, true) => Some(Cmd::Reorder(Reorder::Bottom)),
             ("delete", false, false, false) => Some(Cmd::Delete),
             ("delete", true, false, false) => Some(Cmd::DeleteDoc),
             ("f2", false, false, false) => Some(Cmd::Rename),
             ("i", true, false, false) => Some(Cmd::InsertAfter),
             ("i", true, true, false) => Some(Cmd::InsertBefore),
             ("g", true, false, false) => Some(Cmd::Group),
+            ("t", true, false, false) => Some(Cmd::ToggleTask),
+            ("t", true, true, false) => Some(Cmd::ToggleKind),
             ("enter", false, true, false) => Some(Cmd::InsertBefore),
             ("f10", false, true, false) | ("menu", false, false, false) => {
                 if let Some(s) = self.map.selection().and_then(|s| self.map.layout.box_of(s)) {
@@ -1922,30 +2039,33 @@ impl MapView {
         }
         match (key, ctrl, shift, alt) {
             ("left", false, false, false) => {
-                self.map.nav_left();
-                self.after_select(window, cx);
+                self.nav_left(window, cx);
                 true
             }
             ("right", false, false, false) => {
-                if self.map.nav_right() {
-                    self.relayout(window);
-                    if let Some(s) = self.map.selection() {
-                        self.map.forward_from(s);
-                    }
-                }
-                self.after_select(window, cx);
+                self.nav_right(window, cx);
                 true
             }
+            // Shift+→：收合中就展開；已展開等同 →；沒有子節點不動。
             ("right", false, true, false) => {
                 self.map.reset_digits();
-                self.map.expand_selected();
-                self.after_select(window, cx);
+                let tree = self.map.doc.tree();
+                let has_kids = self.map.selection().is_some_and(|s| tree.has_children(s));
+                if self.map.expand_selected() {
+                    self.after_select(window, cx);
+                } else if has_kids {
+                    self.nav_right(window, cx);
+                }
                 true
             }
+            // Shift+←：展開中就收合；否則等同 ←。
             ("left", false, true, false) => {
                 self.map.reset_digits();
-                self.map.collapse_selected();
-                self.after_select(window, cx);
+                if self.map.collapse_selected() {
+                    self.after_select(window, cx);
+                } else {
+                    self.nav_left(window, cx);
+                }
                 true
             }
             ("*", false, _, false) | ("8", false, true, false) => {
@@ -1968,6 +2088,23 @@ impl MapView {
             }
             _ => false,
         }
+    }
+
+    /// ←：退回父層。
+    fn nav_left(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.map.nav_left();
+        self.after_select(window, cx);
+    }
+
+    /// →：收合中先展開，再沿路徑記憶前進到子節點。
+    fn nav_right(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.map.nav_right() {
+            self.relayout(window);
+            if let Some(s) = self.map.selection() {
+                self.map.forward_from(s);
+            }
+        }
+        self.after_select(window, cx);
     }
 
     fn on_tab(&mut self, _shift: bool, window: &mut Window, cx: &mut Context<Self>) {

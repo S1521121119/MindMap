@@ -7,8 +7,12 @@ use std::sync::{Arc, OnceLock};
 use gpui_kit::{Hsla, Rgba, black, white};
 use resvg::{tiny_skia, usvg};
 
-use super::paint::{FONT_PX, LEVEL_COLORS, border_of, color};
+use super::paint::{
+    CHECK_ACCENT, CHECK_BACK, CHECK_BAR, CHECK_BORDER, CHECK_DERIVED_BACK, CHECK_DESIGN,
+    CHECK_MARK, CHECK_RADIUS, DONE_TEXT, FONT_PX, LEVEL_COLORS, border_of, color,
+};
 use crate::layout::{BoxKind, LBox, Layout, Rect};
+use crate::tree::TaskState;
 
 /// 單邊最多像素；超過就請使用者先縮小。
 const MAX_SIDE: u32 = 16_384;
@@ -183,14 +187,21 @@ fn draw_box(out: &mut String, b: &LBox, offsets: &[Vec<f32>], layout: &Layout) {
     let line_h = layout.line_height * s;
     let baseline =
         |top: f32| top + (line_h - (ASCENT + DESCENT) * font_px) / 2.0 + ASCENT * font_px;
-    let fill = hex(black());
-    let mut text = |x: f32, top: f32, t: &str, run_x: Option<&Vec<f32>>| {
+    let done = b.task == Some(TaskState::Done);
+    let mut text = |x: f32, top: f32, t: &str, run_x: Option<&Vec<f32>>, name: bool| {
+        let strike = name && done;
+        let fill = hex(if strike { color(DONE_TEXT) } else { black() });
+        let deco = if strike {
+            r#" text-decoration="line-through""#
+        } else {
+            ""
+        };
         for (k, (latin, run)) in font_runs(t).into_iter().enumerate() {
             let family = if latin { LATIN_FONTS } else { CJK_FONTS };
             let dx = run_x.and_then(|o| o.get(k)).copied().unwrap_or(0.0);
             let _ = write!(
                 out,
-                r#"<text x="{}" y="{}" font-family="{family}" font-size="{font_px}" fill="{fill}" xml:space="preserve">{}</text>"#,
+                r#"<text x="{}" y="{}" font-family="{family}" font-size="{font_px}" fill="{fill}"{deco} xml:space="preserve">{}</text>"#,
                 x + dx,
                 baseline(top),
                 escape(run),
@@ -198,10 +209,13 @@ fn draw_box(out: &mut String, b: &LBox, offsets: &[Vec<f32>], layout: &Layout) {
         }
     };
     if let Some(num) = &b.number {
-        text(b.number_x, b.line_top(0, layout), num, None);
+        text(b.number_x, b.line_top(0, layout), num, None, false);
     }
     for (i, l) in b.lines.iter().enumerate() {
-        text(b.name_x, b.line_top(i, layout), l, offsets.get(i));
+        text(b.name_x, b.line_top(i, layout), l, offsets.get(i), true);
+    }
+    if let (Some(c), Some(task)) = (b.check, b.task) {
+        draw_check(out, c, task, b.derived);
     }
 
     if let Some(e) = b.expander {
@@ -325,6 +339,72 @@ fn draw_expander(out: &mut String, e: Rect, expanded: bool, border: Hsla, s: f32
     );
 }
 
+/// 推算父節點（`derived`）畫外框款：白底、藍框、藍色記號。
+fn draw_check(out: &mut String, c: Rect, task: TaskState, derived: bool) {
+    let u = c.w / CHECK_DESIGN;
+    if task == TaskState::ToDo || derived {
+        let (back, border) = if derived {
+            (CHECK_DERIVED_BACK, CHECK_ACCENT)
+        } else {
+            (CHECK_BACK, CHECK_BORDER)
+        };
+        let _ = write!(
+            out,
+            r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}" fill="{}" stroke="{}" stroke-width="{u}"/>"#,
+            c.x + 0.5 * u,
+            c.y + 0.5 * u,
+            c.w - u,
+            c.h - u,
+            (CHECK_RADIUS - 0.5) * u,
+            hex(color(back)),
+            hex(color(border)),
+        );
+    }
+    if task == TaskState::ToDo {
+        return;
+    }
+    if !derived {
+        let _ = write!(
+            out,
+            r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}" fill="{}"/>"#,
+            c.x,
+            c.y,
+            c.w,
+            c.h,
+            CHECK_RADIUS * u,
+            hex(color(CHECK_ACCENT)),
+        );
+    }
+    let mark = if derived {
+        hex(color(CHECK_ACCENT))
+    } else {
+        "white".to_string()
+    };
+    let points: &[(f32, f32)] = if task == TaskState::OnGoing {
+        &CHECK_BAR
+    } else {
+        &CHECK_MARK
+    };
+    let d: Vec<String> = points
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, y))| {
+            format!(
+                "{}{} {}",
+                if i == 0 { "M" } else { "L" },
+                c.x + x * u,
+                c.y + y * u
+            )
+        })
+        .collect();
+    let _ = write!(
+        out,
+        r#"<path d="{}" fill="none" stroke="{mark}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        d.join(" "),
+        (1.5 * u).max(1.0),
+    );
+}
+
 fn draw_doc_icon(out: &mut String, d: Rect, border: Hsla) {
     let fold = (d.w * 0.4).max(2.0);
     let (x, y, right, bottom) = (d.x, d.y, d.right(), d.bottom());
@@ -386,6 +466,7 @@ mod tests {
             has_doc: &yes,
             measure: &measure,
             line_height: 18.0,
+            task_filter: Default::default(),
         };
         let l = layout(&tree, &o);
         let offsets = run_offsets(&l, &mut |t: &str| t.chars().count() as f32 * 8.0);

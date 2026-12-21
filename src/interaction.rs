@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::document::{Document, EditAction, TreeEdited};
-use crate::layout::{self, BoxKind, Layout, MovePreview, Rect, Reserve};
+use crate::layout::{self, BoxKind, Layout, MovePreview, Rect, Reserve, TaskFilter};
 use crate::tree::{NodeId, ROOT, Uid};
 
 pub const ZOOM_STEPS: [f32; 17] = [
@@ -39,7 +39,30 @@ pub struct Zone {
 pub enum PasteMode {
     After,
     Before,
+    /// 貼成子節點，放在最後一個。
     Child,
+    /// 貼成子節點，放在第一個。
+    ChildFirst,
+}
+
+impl PasteMode {
+    /// 貼成子節點時在 `parent` 底下的位置；不是子節點模式時回傳 None。
+    pub fn child_position(self, tree: &crate::tree::Tree, parent: NodeId) -> Option<usize> {
+        match self {
+            PasteMode::Child => Some(tree.children(parent).len()),
+            PasteMode::ChildFirst => Some(0),
+            _ => None,
+        }
+    }
+}
+
+/// 兄弟節點間調整順序（`Alt+↑/↓/Home/End`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reorder {
+    Up,
+    Down,
+    Top,
+    Bottom,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +83,8 @@ pub struct MindMap {
     expanded: HashSet<NodeId>,
     pub show_index: bool,
     pub show_child_count: bool,
+    /// 檢視 > 待辦的篩選；匯出一律不套用。
+    pub task_filter: TaskFilter,
     pub zoom_percent: f32,
     pub placeholder: Option<(NodeId, usize)>,
     pub preview: Option<MovePreview>,
@@ -82,6 +107,7 @@ impl MindMap {
             expanded: HashSet::new(),
             show_index: false,
             show_child_count: false,
+            task_filter: TaskFilter::default(),
             zoom_percent: 100.0,
             placeholder: None,
             preview: None,
@@ -96,22 +122,51 @@ impl MindMap {
 
     /// 換樹：保留顯示設定與縮放，其他畫面狀態清空（§6.3）。
     pub fn replace_document(&mut self, doc: Document) {
-        let (show_index, show_child_count, zoom) =
-            (self.show_index, self.show_child_count, self.zoom_percent);
+        let (show_index, show_child_count, zoom, filter) = (
+            self.show_index,
+            self.show_child_count,
+            self.zoom_percent,
+            self.task_filter,
+        );
         let docs = std::mem::take(&mut self.docs);
         let cache = std::mem::take(&mut self.measure_cache);
         *self = MindMap::new(doc);
         self.show_index = show_index;
         self.show_child_count = show_child_count;
         self.zoom_percent = zoom;
+        self.task_filter = filter;
         self.docs = docs;
         self.measure_cache = cache;
+    }
+
+    /// 選取項目的匯出範圍（見 [`Tree::selection_subtree`]）做成一份獨立的心智圖：
+    /// 沿用顯示設定、縮放、文件標記與展開狀態；共同祖先到各節點的路徑一律展開，不選取任何節點。
+    /// 回傳的對照是「原節點 → 新節點」。
+    pub fn part(&self, nodes: &[NodeId]) -> (MindMap, HashMap<NodeId, NodeId>) {
+        let tree = self.doc.tree();
+        let tops = tree.top_level(nodes);
+        let (sub, map) = tree.selection_subtree(&tops);
+        let doc = Document::from_tree(sub, None, self.doc.display_name.clone(), None);
+        let mut m = MindMap::new(doc);
+        m.doc.select(None);
+        m.show_index = self.show_index;
+        m.show_child_count = self.show_child_count;
+        m.zoom_percent = self.zoom_percent;
+        m.docs = self.docs.clone();
+        for (&old, &new) in &map {
+            let on_path = tops.iter().any(|&t| tree.is_descendant_of(t, old));
+            if on_path || self.is_expanded(old) {
+                m.set_expanded(new, true);
+            }
+        }
+        (m, map)
     }
 
     // ---- 排版 ----
 
     /// 重新排版。`measure` 是 100% 縮放下的字寬（呼叫端負責量測，這裡負責快取）。
     pub fn relayout(&mut self, measure: &mut dyn FnMut(&str) -> f32, line_height: f32) {
+        self.reselect_visible();
         self.layout =
             Rc::new(self.compute_layout(self.preview.clone().as_ref(), measure, line_height));
         let layout = &self.layout;
@@ -121,6 +176,38 @@ impl MindMap {
                 .iter()
                 .any(|b| b.node == Some(n) && b.kind == BoxKind::Normal)
         });
+    }
+
+    /// 選取中的節點被待辦篩選藏起來時，選取移到最近一個還看得到的祖先（第一層永遠看得到）。
+    fn reselect_visible(&mut self) {
+        let Some(s) = self.selection() else {
+            return;
+        };
+        let hidden = self.task_filter.hidden(self.doc.tree());
+        if !hidden.contains(&s) {
+            return;
+        }
+        let mut cur = s;
+        while hidden.contains(&cur) {
+            match self.doc.tree().parent(cur) {
+                Some(p) if p != ROOT => cur = p,
+                _ => break,
+            }
+        }
+        self.marks.retain(|m| !hidden.contains(m));
+        self.select(Some(cur));
+    }
+
+    /// 匯出用的排版：不套用待辦篩選、沒有拖曳預覽。
+    pub fn export_layout(
+        &mut self,
+        measure: &mut dyn FnMut(&str) -> f32,
+        line_height: f32,
+    ) -> Layout {
+        let filter = std::mem::take(&mut self.task_filter);
+        let out = self.compute_layout(None, measure, line_height);
+        self.task_filter = filter;
+        out
     }
 
     pub fn compute_layout(
@@ -165,6 +252,7 @@ impl MindMap {
             has_doc: &has_doc,
             measure: &m,
             line_height,
+            task_filter: self.task_filter,
         };
         let out = layout::layout(tree, &options);
         if cache.len() > 50_000 {
@@ -479,27 +567,29 @@ impl MindMap {
         self.select(Some(next));
     }
 
-    /// Shift+→：展開選取的節點。
-    pub fn expand_selected(&mut self) {
-        if let Some(s) = self.selection().filter(|&s| self.is_drawn(s)) {
+    /// Shift+→：選取的節點有子節點且收合中就展開，回傳 true；
+    /// 回傳 false 時由呼叫端決定（已展開等同 →，沒有子節點不動）。
+    pub fn expand_selected(&mut self) -> bool {
+        let Some(s) = self.selection().filter(|&s| self.is_drawn(s)) else {
+            return false;
+        };
+        if self.doc.tree().has_children(s) && !self.is_expanded(s) {
             self.set_expanded(s, true);
+            return true;
         }
+        false
     }
 
-    /// Shift+←：展開中就收合；否則選父節點並收合它。
-    pub fn collapse_selected(&mut self) {
-        let Some(s) = self.selection() else { return };
+    /// Shift+←：選取的節點有子節點且展開中就收合，回傳 true；否則回傳 false，由呼叫端當成 ←。
+    pub fn collapse_selected(&mut self) -> bool {
+        let Some(s) = self.selection() else {
+            return false;
+        };
         if self.doc.tree().has_children(s) && self.is_expanded(s) {
             self.set_expanded(s, false);
-            return;
+            return true;
         }
-        let p = self.doc.tree().parent(s).unwrap_or(ROOT);
-        if p != ROOT {
-            self.marks.clear();
-            self.anchor = Some(p);
-            self.select(Some(p));
-            self.set_expanded(p, false);
-        }
+        false
     }
 
     pub fn reset_digits(&mut self) {
@@ -599,7 +689,7 @@ impl MindMap {
         let reference = match mode {
             PasteMode::After => tops.last().copied().or(self.selection()),
             PasteMode::Before => tops.first().copied().or(self.selection()),
-            PasteMode::Child => {
+            PasteMode::Child | PasteMode::ChildFirst => {
                 let t = if self.marks.is_empty() {
                     self.selection()?
                 } else if self.marks.len() == 1 {
@@ -607,7 +697,7 @@ impl MindMap {
                 } else {
                     return None;
                 };
-                return (!tree.has_children(t)).then_some((t, 0));
+                return Some((t, mode.child_position(tree, t)?));
             }
         };
         match reference {
@@ -618,6 +708,32 @@ impl MindMap {
             }
             None => Some((ROOT, tree.children(ROOT).len())),
         }
+    }
+
+    /// 調整兄弟順序的搬移：(要搬的節點, 父節點, 插入位置)。
+    /// 對象是 EditTargets 的頂層節點，必須同一個父節點；已經到頭時回傳 None。
+    pub fn reorder_target(&self, how: Reorder) -> Option<(Vec<NodeId>, NodeId, usize)> {
+        let tree = self.doc.tree();
+        let mut tops = tree.top_level(&self.edit_targets());
+        let parent = tree.parent(*tops.first()?)?;
+        if tops.iter().any(|&t| tree.parent(t) != Some(parent)) {
+            return None;
+        }
+        tops.sort_by_key(|&t| tree.sibling_number(t));
+        let first = tree.sibling_number(tops[0]) - 1;
+        let last = tree.sibling_number(*tops.last()?) - 1;
+        let len = tree.children(parent).len();
+        let contiguous = last - first + 1 == tops.len();
+        let position = match how {
+            Reorder::Up if first > 0 => first - 1,
+            Reorder::Up if !contiguous => 0,
+            Reorder::Down if last + 1 < len => last + 2,
+            Reorder::Down if !contiguous => len,
+            Reorder::Top => 0,
+            Reorder::Bottom => len,
+            _ => return None,
+        };
+        Some((tops, parent, position))
     }
 
     // ---- 拖曳插入區塊（§8.5）----
@@ -892,14 +1008,44 @@ mod tests {
     }
 
     #[test]
+    fn reorder_siblings() {
+        let (mut m, [root, i1, i2, i3, _, _]) = map();
+        let order = |m: &MindMap| m.doc.tree().children(root).to_vec();
+        let apply = |m: &mut MindMap, how| {
+            let (nodes, parent, pos) = m.reorder_target(how).unwrap();
+            m.doc.move_nodes(&nodes, parent, pos, None).unwrap();
+        };
+        m.select(Some(i1));
+        assert_eq!(m.reorder_target(Reorder::Up), None);
+        assert_eq!(m.reorder_target(Reorder::Top), Some((vec![i1], root, 0)));
+        apply(&mut m, Reorder::Down);
+        assert_eq!(order(&m), [i2, i1, i3]);
+        apply(&mut m, Reorder::Bottom);
+        assert_eq!(order(&m), [i2, i3, i1]);
+        assert_eq!(m.reorder_target(Reorder::Down), None);
+        apply(&mut m, Reorder::Up);
+        assert_eq!(order(&m), [i2, i1, i3]);
+        m.select(Some(i3));
+        apply(&mut m, Reorder::Top);
+        assert_eq!(order(&m), [i3, i2, i1]);
+        // 多選的兄弟一起搬，不相鄰的先併在一起。
+        m.set_marks([i3, i1]);
+        apply(&mut m, Reorder::Up);
+        assert_eq!(order(&m), [i3, i1, i2]);
+        assert_eq!(m.reorder_target(Reorder::Up), None);
+    }
+
+    #[test]
     fn paste_targets() {
         let (mut m, [root, i1, _, i3, i4, _]) = map();
         m.select(Some(i4));
         assert_eq!(m.paste_target(PasteMode::After), Some((i3, 1)));
         assert_eq!(m.paste_target(PasteMode::Before), Some((i3, 0)));
         assert_eq!(m.paste_target(PasteMode::Child), Some((i4, 0)));
+        assert_eq!(m.paste_target(PasteMode::ChildFirst), Some((i4, 0)));
         m.select(Some(i3));
-        assert_eq!(m.paste_target(PasteMode::Child), None);
+        assert_eq!(m.paste_target(PasteMode::Child), Some((i3, 2)));
+        assert_eq!(m.paste_target(PasteMode::ChildFirst), Some((i3, 0)));
         m.set_marks([i1]);
         assert_eq!(m.paste_target(PasteMode::After), Some((root, 1)));
         m.clear_marks();
@@ -942,5 +1088,28 @@ mod tests {
             )
         );
         let _ = root;
+    }
+
+    #[test]
+    fn hidden_selection_moves_to_visible_ancestor() {
+        use crate::tree::TaskState;
+        let (mut m, [root, _, _, i3, i4, i5]) = map();
+        m.doc.toggle_kind(&[i3, i4, i5]).unwrap();
+        m.select(Some(i5));
+        m.task_filter.todo = false;
+        relayout(&mut m);
+        // i3、i4、i5 都是 To Do 而且底下沒有要顯示的節點：選取退到 Root。
+        assert_eq!(m.selection(), Some(root));
+        assert!(!m.is_drawn(i3));
+        // 根節點本身被篩掉也仍然畫出來、可以選取。
+        m.doc.toggle_kind(&[root]).unwrap();
+        m.select(Some(root));
+        relayout(&mut m);
+        assert_eq!(m.doc.tree().task(root), Some(TaskState::ToDo));
+        assert!(m.is_drawn(root) && m.selection() == Some(root));
+        assert!(m.layout.box_of(root).unwrap().faded);
+        // 匯出用的排版不套用篩選。
+        let l = m.export_layout(&mut |s| measure(s), 14.67);
+        assert!(l.is_drawn(i3));
     }
 }
