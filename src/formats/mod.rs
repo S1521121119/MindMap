@@ -3,6 +3,7 @@
 pub mod csv;
 pub mod html;
 pub mod native;
+pub mod outline;
 pub mod tree_text;
 
 /// 讀檔警告：相同文字只留第一則。

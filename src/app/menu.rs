@@ -20,7 +20,8 @@ pub enum Cmd {
     OpenRecent(usize),
     ClearRecent,
     Exit,
-    Import,
+    Import(Import),
+    ExportOutline,
     ExportCsv,
     ExportText,
     ExportImage,
@@ -65,9 +66,17 @@ pub enum Cmd {
     ToggleMark,
 }
 
+/// 匯入格式。
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Import {
+    Outline,
+    Csv,
+}
+
 /// 匯出格式。
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Export {
+    Outline,
     Text,
     Csv,
     Image,
@@ -358,10 +367,17 @@ impl OpenMenu {
                 item("符合視窗(&F)", "Ctrl+Alt+0", true, Cmd::ZoomFit),
             ],
             _ => vec![
-                item("匯入(&I)...", "", true, Cmd::Import),
+                sub(
+                    "匯入(&I)",
+                    vec![
+                        item("大綱(&O) (.txt)...", "", true, Cmd::Import(Import::Outline)),
+                        item("表格(&C) (.csv)...", "", true, Cmd::Import(Import::Csv)),
+                    ],
+                ),
                 sub(
                     "匯出(&E)",
                     vec![
+                        item("大綱(&O) (.txt)...", "", true, Cmd::ExportOutline),
                         item("樹狀圖(&T) (.txt)...", "", true, Cmd::ExportText),
                         item("表格(&C) (.csv)...", "", true, Cmd::ExportCsv),
                         item("圖片(&I) (.png)...", "", true, Cmd::ExportImage),
@@ -560,6 +576,12 @@ impl OpenMenu {
                 sub(
                     "匯出選取項目",
                     vec![
+                        item(
+                            "大綱 (.txt)...",
+                            "",
+                            true,
+                            Cmd::ExportSelection(Export::Outline),
+                        ),
                         item(
                             "樹狀圖 (.txt)...",
                             "",

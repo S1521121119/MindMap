@@ -719,7 +719,8 @@ impl MapView {
             }
             Cmd::ClearRecent => recent::clear(),
             Cmd::Exit => self.close_window(window, cx),
-            Cmd::Import => self.import(window, cx),
+            Cmd::Import(kind) => self.import(kind, window, cx),
+            Cmd::ExportOutline => self.export_outline(None, window, cx),
             Cmd::ExportCsv => self.export_csv(None, window, cx),
             Cmd::ExportText => self.export_text(None, window, cx),
             Cmd::ExportImage => self.export_image(true, None, window, cx),
@@ -728,6 +729,7 @@ impl MapView {
                 let part = Some(self.objects(target)).filter(|n| !n.is_empty());
                 if part.is_some() {
                     match kind {
+                        menu::Export::Outline => self.export_outline(part, window, cx),
                         menu::Export::Text => self.export_text(part, window, cx),
                         menu::Export::Csv => self.export_csv(part, window, cx),
                         menu::Export::Image => self.export_image(true, part, window, cx),
