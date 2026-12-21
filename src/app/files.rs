@@ -468,6 +468,10 @@ impl MapView {
                 sub.relayout(&mut |s: &str| Self::text_width(window, s), self.line_height);
                 (*sub.layout).clone()
             }
+            // 畫面套用了待辦篩選時另外排一次：匯出一律包含全部節點。
+            None if !self.map.task_filter.is_all() => self
+                .map
+                .export_layout(&mut |s: &str| Self::text_width(window, s), self.line_height),
             None => (*self.map.layout).clone(),
         };
         let title = if preview {

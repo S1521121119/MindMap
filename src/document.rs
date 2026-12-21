@@ -595,9 +595,7 @@ impl Document {
 
     /// 只在最新一步是 Wrap 時有效：復原它，不放進重做清單。
     pub fn cancel_group(&mut self) -> Option<TreeEdited> {
-        if self.history.last_wrap_mut().is_none() {
-            return None;
-        }
+        self.history.last_wrap_mut()?;
         let r = self.history.discard_last(&mut self.tree)?;
         Some(self.edited(EditAction::CancelGroup, r.nodes, r.focus))
     }

@@ -5,7 +5,7 @@ pub mod markdown;
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use crate::tree::{NodeId, ROOT, Tree, Uid};
+use crate::tree::{NodeId, ROOT, TaskState, Tree, Uid};
 
 const CSS: &str = include_str!("page.css");
 const JS: &str = include_str!("page.js");
@@ -62,7 +62,14 @@ fn write_node(page: &Page, id: NodeId, out: &mut String) {
     if !kids.is_empty() {
         out.push_str("<button class=\"exp\" type=\"button\" tabindex=\"-1\" aria-label=\"展開或收合\"></button>");
     }
-    let _ = write!(out, "<span class=\"name\">{}</span>", escape(tree.name(id)));
+    let name_class = match tree.task(id) {
+        Some(task) => {
+            let _ = write!(out, "<span class=\"check {}\" aria-label=\"{}\"></span>", task.key(), task.key());
+            if task == TaskState::Done { "name done-text" } else { "name" }
+        }
+        None => "name",
+    };
+    let _ = write!(out, "<span class=\"{name_class}\">{}</span>", escape(tree.name(id)));
     if has_doc {
         out.push_str("<button class=\"doc-icon\" type=\"button\" tabindex=\"-1\" title=\"開啟文件 (Enter)\" aria-label=\"開啟文件\"></button>");
     }
@@ -144,6 +151,18 @@ mod tests {
         assert_eq!(out.matches("<template").count(), 1);
         assert_eq!(out.matches("class=\"doc-icon\"").count(), 1);
         assert!(out.contains(" data-doc>"));
+    }
+
+    #[test]
+    fn task_nodes_draw_checkboxes() {
+        let mut t = Tree::new();
+        let a = t.add_path(&["P", "A"]).unwrap();
+        let n = t.add_path(&["P", "N"]).unwrap();
+        t.set_task(a, Some(TaskState::Done));
+        let out = render(&t, &[], None, &HashMap::new());
+        assert!(out.contains("<span class=\"check done\" aria-label=\"done\"></span><span class=\"name done-text\">A</span>"), "{out}");
+        assert_eq!(out.matches("class=\"check ").count(), 1);
+        let _ = n;
     }
 
     #[test]

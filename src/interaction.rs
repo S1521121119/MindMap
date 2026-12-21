@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::document::{Document, EditAction, TreeEdited};
-use crate::layout::{self, BoxKind, Layout, MovePreview, Rect, Reserve};
+use crate::layout::{self, BoxKind, Layout, MovePreview, Rect, Reserve, TaskFilter};
 use crate::tree::{NodeId, ROOT, Uid};
 
 pub const ZOOM_STEPS: [f32; 17] = [
@@ -83,6 +83,8 @@ pub struct MindMap {
     expanded: HashSet<NodeId>,
     pub show_index: bool,
     pub show_child_count: bool,
+    /// 檢視 > 待辦的篩選；匯出一律不套用。
+    pub task_filter: TaskFilter,
     pub zoom_percent: f32,
     pub placeholder: Option<(NodeId, usize)>,
     pub preview: Option<MovePreview>,
@@ -105,6 +107,7 @@ impl MindMap {
             expanded: HashSet::new(),
             show_index: false,
             show_child_count: false,
+            task_filter: TaskFilter::default(),
             zoom_percent: 100.0,
             placeholder: None,
             preview: None,
@@ -119,14 +122,19 @@ impl MindMap {
 
     /// 換樹：保留顯示設定與縮放，其他畫面狀態清空（§6.3）。
     pub fn replace_document(&mut self, doc: Document) {
-        let (show_index, show_child_count, zoom) =
-            (self.show_index, self.show_child_count, self.zoom_percent);
+        let (show_index, show_child_count, zoom, filter) = (
+            self.show_index,
+            self.show_child_count,
+            self.zoom_percent,
+            self.task_filter,
+        );
         let docs = std::mem::take(&mut self.docs);
         let cache = std::mem::take(&mut self.measure_cache);
         *self = MindMap::new(doc);
         self.show_index = show_index;
         self.show_child_count = show_child_count;
         self.zoom_percent = zoom;
+        self.task_filter = filter;
         self.docs = docs;
         self.measure_cache = cache;
     }
@@ -158,6 +166,7 @@ impl MindMap {
 
     /// 重新排版。`measure` 是 100% 縮放下的字寬（呼叫端負責量測，這裡負責快取）。
     pub fn relayout(&mut self, measure: &mut dyn FnMut(&str) -> f32, line_height: f32) {
+        self.reselect_visible();
         self.layout =
             Rc::new(self.compute_layout(self.preview.clone().as_ref(), measure, line_height));
         let layout = &self.layout;
@@ -167,6 +176,38 @@ impl MindMap {
                 .iter()
                 .any(|b| b.node == Some(n) && b.kind == BoxKind::Normal)
         });
+    }
+
+    /// 選取中的節點被待辦篩選藏起來時，選取移到最近一個還看得到的祖先（第一層永遠看得到）。
+    fn reselect_visible(&mut self) {
+        let Some(s) = self.selection() else {
+            return;
+        };
+        let hidden = self.task_filter.hidden(self.doc.tree());
+        if !hidden.contains(&s) {
+            return;
+        }
+        let mut cur = s;
+        while hidden.contains(&cur) {
+            match self.doc.tree().parent(cur) {
+                Some(p) if p != ROOT => cur = p,
+                _ => break,
+            }
+        }
+        self.marks.retain(|m| !hidden.contains(m));
+        self.select(Some(cur));
+    }
+
+    /// 匯出用的排版：不套用待辦篩選、沒有拖曳預覽。
+    pub fn export_layout(
+        &mut self,
+        measure: &mut dyn FnMut(&str) -> f32,
+        line_height: f32,
+    ) -> Layout {
+        let filter = std::mem::take(&mut self.task_filter);
+        let out = self.compute_layout(None, measure, line_height);
+        self.task_filter = filter;
+        out
     }
 
     pub fn compute_layout(
@@ -211,6 +252,7 @@ impl MindMap {
             has_doc: &has_doc,
             measure: &m,
             line_height,
+            task_filter: self.task_filter,
         };
         let out = layout::layout(tree, &options);
         if cache.len() > 50_000 {
@@ -1046,5 +1088,28 @@ mod tests {
             )
         );
         let _ = root;
+    }
+
+    #[test]
+    fn hidden_selection_moves_to_visible_ancestor() {
+        use crate::tree::TaskState;
+        let (mut m, [root, _, _, i3, i4, i5]) = map();
+        m.doc.toggle_kind(&[i3, i4, i5]).unwrap();
+        m.select(Some(i5));
+        m.task_filter.todo = false;
+        relayout(&mut m);
+        // i3、i4、i5 都是 To Do 而且底下沒有要顯示的節點：選取退到 Root。
+        assert_eq!(m.selection(), Some(root));
+        assert!(!m.is_drawn(i3));
+        // 根節點本身被篩掉也仍然畫出來、可以選取。
+        m.doc.toggle_kind(&[root]).unwrap();
+        m.select(Some(root));
+        relayout(&mut m);
+        assert_eq!(m.doc.tree().task(root), Some(TaskState::ToDo));
+        assert!(m.is_drawn(root) && m.selection() == Some(root));
+        assert!(m.layout.box_of(root).unwrap().faded);
+        // 匯出用的排版不套用篩選。
+        let l = m.export_layout(&mut |s| measure(s), 14.67);
+        assert!(l.is_drawn(i3));
     }
 }

@@ -8,7 +8,7 @@ use gpui_kit::*;
 
 use super::MapView;
 use crate::interaction::{PasteMode, Reorder};
-use crate::tree::NodeId;
+use crate::tree::{NodeId, TaskState};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cmd {
@@ -44,10 +44,18 @@ pub enum Cmd {
     OpenDoc,
     DeleteDoc,
     Group,
+    /// 切換待辦狀態（Ctrl+T）。
+    ToggleTask,
+    /// 切換節點樣式：一般節點 ↔ TaskNode（Ctrl+Shift+T）。
+    ToggleKind,
     ExpandAll,
     CollapseAll,
     ToggleIndex,
     ToggleChildCount,
+    /// 檢視 > 待辦 > Show All：三種狀態都顯示。
+    ShowAllTasks,
+    /// 檢視 > 待辦：切換某個狀態的 TaskNode 要不要顯示。
+    ToggleTaskFilter(TaskState),
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -220,6 +228,35 @@ fn recent_menu() -> Entry {
     sub("最近開啟的檔案(&R)", entries)
 }
 
+/// 檢視 > 待辦：Show All 是指令（本身不打勾），三個 Show 預設打勾、可以全部取消。
+fn task_menu(f: crate::layout::TaskFilter) -> Entry {
+    sub(
+        "待辦(&D)",
+        vec![
+            item("Show &All", "", true, Cmd::ShowAllTasks),
+            Entry::Sep,
+            check(
+                "Show &To Do",
+                "",
+                f.todo,
+                Cmd::ToggleTaskFilter(TaskState::ToDo),
+            ),
+            check(
+                "Show On &Going",
+                "",
+                f.ongoing,
+                Cmd::ToggleTaskFilter(TaskState::OnGoing),
+            ),
+            check(
+                "Show &Done",
+                "",
+                f.done,
+                Cmd::ToggleTaskFilter(TaskState::Done),
+            ),
+        ],
+    )
+}
+
 /// 功能表列標題；`&` 後的字母是 `Alt` 快速鍵。
 const BAR_TITLES: [&str; 4] = ["檔案(&F)", "編輯(&E)", "檢視(&V)", "工具(&T)"];
 pub const BAR_COUNT: usize = BAR_TITLES.len();
@@ -309,6 +346,8 @@ impl OpenMenu {
                     map.show_child_count,
                     Cmd::ToggleChildCount,
                 ),
+                Entry::Sep,
+                task_menu(map.task_filter),
                 Entry::Sep,
                 item("放大(&I)", "Ctrl++", map.zoom_percent < 500.0, Cmd::ZoomIn),
                 item("縮小(&O)", "Ctrl+-", map.zoom_percent > 20.0, Cmd::ZoomOut),
@@ -470,6 +509,7 @@ impl OpenMenu {
             let parent = tree.parent(t).unwrap_or(crate::tree::ROOT);
             let sib_ok = clip && !map.in_cut_subtree(parent);
             let child_ok = clip && !map.in_cut_subtree(t);
+            let task_ok = map.doc.can_toggle_task(&view.task_objects(Some(t)));
             entries.extend([
                 Entry::Sep,
                 item("插入之前", "Ctrl+Shift+I", drawn, Cmd::InsertBefore),
@@ -488,6 +528,9 @@ impl OpenMenu {
                 ),
                 item("刪除文件", "Ctrl+Del", has_doc, Cmd::DeleteDoc),
                 item("群組", "Ctrl+G", drawn, Cmd::Group),
+                Entry::Sep,
+                item("切換待辦狀態", "Ctrl+T", task_ok, Cmd::ToggleTask),
+                item("切換節點樣式", "Ctrl+Shift+T", true, Cmd::ToggleKind),
                 Entry::Sep,
                 item("複製", "Ctrl+C", true, Cmd::Copy),
                 item("複製(路徑)", "Ctrl+Shift+C", true, Cmd::CopyPath),

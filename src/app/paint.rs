@@ -6,7 +6,7 @@ use gpui_kit::*;
 
 use crate::interaction::{Zone, ZoneKind};
 use crate::layout::{BoxKind, LBox, Layout, Rect};
-use crate::tree::NodeId;
+use crate::tree::{NodeId, TaskState};
 
 pub const FONT_FAMILY: &str = "Consolas";
 pub const FONT_PX: f32 = 14.67;
@@ -22,6 +22,18 @@ pub(super) const LEVEL_COLORS: [[(u8, u8, u8); 2]; 6] = [
 ];
 const DIMMED: (u8, u8, u8) = (170, 170, 170);
 pub const ACCENT: (u8, u8, u8) = (0, 120, 215);
+/// 勾選框（CascadeCheckBox 的配色）：框線、空框底色、填滿的藍。
+pub(super) const CHECK_BORDER: (u8, u8, u8) = (0x62, 0x62, 0x62);
+pub(super) const CHECK_BACK: (u8, u8, u8) = (0xF3, 0xF3, 0xF3);
+pub(super) const CHECK_ACCENT: (u8, u8, u8) = (0x00, 0x5F, 0xB8);
+/// Done 的名稱文字顏色。
+pub(super) const DONE_TEXT: (u8, u8, u8) = (128, 128, 128);
+/// 勾選框的設計尺寸與圓角（13×13，對應 CascadeCheckBox）。
+pub(super) const CHECK_DESIGN: f32 = 13.0;
+pub(super) const CHECK_RADIUS: f32 = 2.5;
+/// 勾選框裡白色記號的折點（設計座標）。
+pub(super) const CHECK_BAR: [(f32, f32); 2] = [(3.5, 6.5), (9.5, 6.5)];
+pub(super) const CHECK_MARK: [(f32, f32); 3] = [(3.5, 6.75), (5.5, 8.75), (9.5, 4.75)];
 const GHOST_OPACITY: f32 = 0.45;
 
 pub fn color(c: (u8, u8, u8)) -> Hsla {
@@ -90,13 +102,27 @@ fn snap_inflate(b: Bounds<Pixels>, d: f32, window: &Window) -> Bounds<Pixels> {
 }
 
 pub fn shape(text: &str, font_px: f32, color: Hsla, window: &Window) -> ShapedLine {
+    shape_styled(text, font_px, color, false, window)
+}
+
+/// `strike` 為 true 時加刪除線（Done 的 TaskNode）。
+pub fn shape_styled(
+    text: &str,
+    font_px: f32,
+    color: Hsla,
+    strike: bool,
+    window: &Window,
+) -> ShapedLine {
     let run = TextRun {
         len: text.len(),
         font: font(FONT_FAMILY),
         color,
         background_color: None,
         underline: None,
-        strikethrough: None,
+        strikethrough: strike.then(|| StrikethroughStyle {
+            thickness: px(1.0),
+            color: Some(color),
+        }),
     };
     window.text_system().shape_line(
         SharedString::from(text.to_string()),
@@ -259,8 +285,19 @@ fn paint_box(b: &LBox, layout: &Layout, o: Point<Pixels>, window: &mut Window, c
             cx,
         );
     }
+    let done = b.task == Some(TaskState::Done);
+    let name_color = if done {
+        let c = color(DONE_TEXT);
+        if b.translucent() {
+            toward_white(c, 1.0 - GHOST_OPACITY)
+        } else {
+            c
+        }
+    } else {
+        text
+    };
     for (i, l) in b.lines.iter().enumerate() {
-        let line = shape(l, font_px, text, window);
+        let line = shape_styled(l, font_px, name_color, done, window);
         let _ = line.paint(
             point(o.x + px(b.name_x), o.y + px(b.line_top(i, layout))),
             line_h,
@@ -269,6 +306,10 @@ fn paint_box(b: &LBox, layout: &Layout, o: Point<Pixels>, window: &mut Window, c
             window,
             cx,
         );
+    }
+
+    if let (Some(c), Some(task)) = (b.check, b.task) {
+        paint_check(c, task, b.translucent(), o, window);
     }
 
     if let Some(e) = b.expander {
@@ -335,6 +376,53 @@ fn paint_box(b: &LBox, layout: &Layout, o: Point<Pixels>, window: &mut Window, c
         if let Ok(p) = x.build() {
             window.paint_path(p, color((255, 0, 0)));
         }
+    }
+}
+
+/// TaskNode 勾選框：To Do 空框；On Going 藍底白橫線；Done 藍底白勾。
+fn paint_check(c: Rect, task: TaskState, faded: bool, o: Point<Pixels>, window: &mut Window) {
+    let u = c.w / CHECK_DESIGN;
+    let tone = |rgb: (u8, u8, u8)| {
+        let h = color(rgb);
+        if faded {
+            toward_white(h, 1.0 - GHOST_OPACITY)
+        } else {
+            h
+        }
+    };
+    if task == TaskState::ToDo {
+        let inner = c.inflate(-0.5 * u);
+        window.paint_quad(quad(
+            bounds_of(inner, o),
+            px((CHECK_RADIUS - 0.5) * u),
+            tone(CHECK_BACK),
+            px(u.max(1.0)),
+            tone(CHECK_BORDER),
+            BorderStyle::Solid,
+        ));
+        return;
+    }
+    window.paint_quad(quad(
+        bounds_of(c, o),
+        px(CHECK_RADIUS * u),
+        tone(CHECK_ACCENT),
+        px(0.),
+        transparent_black(),
+        BorderStyle::Solid,
+    ));
+    let points: &[(f32, f32)] = if task == TaskState::OnGoing {
+        &CHECK_BAR
+    } else {
+        &CHECK_MARK
+    };
+    let at = |(x, y): (f32, f32)| point(o.x + px(c.x + x * u), o.y + px(c.y + y * u));
+    let mut p = PathBuilder::stroke(px((1.5 * u).max(1.0)));
+    p.move_to(at(points[0]));
+    for &q in &points[1..] {
+        p.line_to(at(q));
+    }
+    if let Ok(path) = p.build() {
+        window.paint_path(path, tone((255, 255, 255)));
     }
 }
 
