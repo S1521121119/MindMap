@@ -182,6 +182,8 @@ pub struct LBox {
     /// TaskNode 的勾選框。
     pub check: Option<Rect>,
     pub task: Option<TaskState>,
+    /// 狀態由 TaskNode 子節點推算（不能自己切換），勾選框畫成外框款。
+    pub derived: bool,
     /// 被篩掉、但底下還有要顯示的節點，變淡畫出來當路徑。
     pub faded: bool,
     pub depth: usize,
@@ -799,6 +801,7 @@ pub fn layout(tree: &Tree, o: &Options) -> Layout {
             doc_icon: doc_icon.map(|r| r.scaled(scale)),
             check: check.map(|r| r.scaled(scale)),
             task,
+            derived: task.is_some() && n.node.is_some_and(|id| tree.has_task_children(id)),
             faded,
             depth: n.depth,
             column: n.column,
@@ -1056,6 +1059,7 @@ mod tests {
         assert!(c.right() <= ba.name_x && ba.name_x == bn.name_x);
         assert_eq!(l.hit_check(c.x + 1.0, c.y + 1.0), Some(a));
         assert_eq!(l.box_of(b).unwrap().task, Some(TaskState::ToDo));
+        assert!(l.box_of(p).unwrap().derived && !ba.derived);
         // 底下只有一般子節點的 TaskNode 不顯示 (0/0)。
         t.set_task(a, None);
         t.set_task(b, None);

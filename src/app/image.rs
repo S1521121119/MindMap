@@ -8,8 +8,8 @@ use gpui_kit::{Hsla, Rgba, black, white};
 use resvg::{tiny_skia, usvg};
 
 use super::paint::{
-    CHECK_ACCENT, CHECK_BACK, CHECK_BAR, CHECK_BORDER, CHECK_DESIGN, CHECK_MARK, CHECK_RADIUS,
-    DONE_TEXT, FONT_PX, LEVEL_COLORS, border_of, color,
+    CHECK_ACCENT, CHECK_BACK, CHECK_BAR, CHECK_BORDER, CHECK_DERIVED_BACK, CHECK_DESIGN,
+    CHECK_MARK, CHECK_RADIUS, DONE_TEXT, FONT_PX, LEVEL_COLORS, border_of, color,
 };
 use crate::layout::{BoxKind, LBox, Layout, Rect};
 use crate::tree::TaskState;
@@ -215,7 +215,7 @@ fn draw_box(out: &mut String, b: &LBox, offsets: &[Vec<f32>], layout: &Layout) {
         text(b.name_x, b.line_top(i, layout), l, offsets.get(i), true);
     }
     if let (Some(c), Some(task)) = (b.check, b.task) {
-        draw_check(out, c, task);
+        draw_check(out, c, task, b.derived);
     }
 
     if let Some(e) = b.expander {
@@ -339,9 +339,15 @@ fn draw_expander(out: &mut String, e: Rect, expanded: bool, border: Hsla, s: f32
     );
 }
 
-fn draw_check(out: &mut String, c: Rect, task: TaskState) {
+/// 推算父節點（`derived`）畫外框款：白底、藍框、藍色記號。
+fn draw_check(out: &mut String, c: Rect, task: TaskState, derived: bool) {
     let u = c.w / CHECK_DESIGN;
-    if task == TaskState::ToDo {
+    if task == TaskState::ToDo || derived {
+        let (back, border) = if derived {
+            (CHECK_DERIVED_BACK, CHECK_ACCENT)
+        } else {
+            (CHECK_BACK, CHECK_BORDER)
+        };
         let _ = write!(
             out,
             r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}" fill="{}" stroke="{}" stroke-width="{u}"/>"#,
@@ -350,21 +356,30 @@ fn draw_check(out: &mut String, c: Rect, task: TaskState) {
             c.w - u,
             c.h - u,
             (CHECK_RADIUS - 0.5) * u,
-            hex(color(CHECK_BACK)),
-            hex(color(CHECK_BORDER)),
+            hex(color(back)),
+            hex(color(border)),
         );
+    }
+    if task == TaskState::ToDo {
         return;
     }
-    let _ = write!(
-        out,
-        r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}" fill="{}"/>"#,
-        c.x,
-        c.y,
-        c.w,
-        c.h,
-        CHECK_RADIUS * u,
-        hex(color(CHECK_ACCENT)),
-    );
+    if !derived {
+        let _ = write!(
+            out,
+            r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}" fill="{}"/>"#,
+            c.x,
+            c.y,
+            c.w,
+            c.h,
+            CHECK_RADIUS * u,
+            hex(color(CHECK_ACCENT)),
+        );
+    }
+    let mark = if derived {
+        hex(color(CHECK_ACCENT))
+    } else {
+        "white".to_string()
+    };
     let points: &[(f32, f32)] = if task == TaskState::OnGoing {
         &CHECK_BAR
     } else {
@@ -384,7 +399,7 @@ fn draw_check(out: &mut String, c: Rect, task: TaskState) {
         .collect();
     let _ = write!(
         out,
-        r#"<path d="{}" fill="none" stroke="white" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        r#"<path d="{}" fill="none" stroke="{mark}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round"/>"#,
         d.join(" "),
         (1.5 * u).max(1.0),
     );

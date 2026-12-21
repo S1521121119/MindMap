@@ -64,7 +64,9 @@ fn write_node(page: &Page, id: NodeId, out: &mut String) {
     }
     let name_class = match tree.task(id) {
         Some(task) => {
-            let _ = write!(out, "<span class=\"check {}\" aria-label=\"{}\"></span>", task.key(), task.key());
+            // 推算父節點畫外框款。
+            let derived = if tree.has_task_children(id) { " derived" } else { "" };
+            let _ = write!(out, "<span class=\"check {}{derived}\" aria-label=\"{}\"></span>", task.key(), task.key());
             if task == TaskState::Done { "name done-text" } else { "name" }
         }
         None => "name",
@@ -159,9 +161,11 @@ mod tests {
         let a = t.add_path(&["P", "A"]).unwrap();
         let n = t.add_path(&["P", "N"]).unwrap();
         t.set_task(a, Some(TaskState::Done));
+        t.set_task(t.parent(a).unwrap(), Some(TaskState::Done));
         let out = render(&t, &[], None, &HashMap::new());
         assert!(out.contains("<span class=\"check done\" aria-label=\"done\"></span><span class=\"name done-text\">A</span>"), "{out}");
-        assert_eq!(out.matches("class=\"check ").count(), 1);
+        assert!(out.contains("<span class=\"check done derived\""));
+        assert_eq!(out.matches("class=\"check ").count(), 2);
         let _ = n;
     }
 

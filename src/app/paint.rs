@@ -26,6 +26,8 @@ pub const ACCENT: (u8, u8, u8) = (0, 120, 215);
 pub(super) const CHECK_BORDER: (u8, u8, u8) = (0x62, 0x62, 0x62);
 pub(super) const CHECK_BACK: (u8, u8, u8) = (0xF3, 0xF3, 0xF3);
 pub(super) const CHECK_ACCENT: (u8, u8, u8) = (0x00, 0x5F, 0xB8);
+/// 推算父節點（外框款）的底色。
+pub(super) const CHECK_DERIVED_BACK: (u8, u8, u8) = (0xFF, 0xFF, 0xFF);
 /// Done 的名稱文字顏色。
 pub(super) const DONE_TEXT: (u8, u8, u8) = (128, 128, 128);
 /// 勾選框的設計尺寸與圓角（13×13，對應 CascadeCheckBox）。
@@ -309,7 +311,7 @@ fn paint_box(b: &LBox, layout: &Layout, o: Point<Pixels>, window: &mut Window, c
     }
 
     if let (Some(c), Some(task)) = (b.check, b.task) {
-        paint_check(c, task, b.translucent(), o, window);
+        paint_check(c, task, b.derived, b.translucent(), o, window);
     }
 
     if let Some(e) = b.expander {
@@ -380,7 +382,15 @@ fn paint_box(b: &LBox, layout: &Layout, o: Point<Pixels>, window: &mut Window, c
 }
 
 /// TaskNode 勾選框：To Do 空框；On Going 藍底白橫線；Done 藍底白勾。
-fn paint_check(c: Rect, task: TaskState, faded: bool, o: Point<Pixels>, window: &mut Window) {
+/// 推算父節點（`derived`）畫外框款：白底、藍框，記號也是藍色。
+fn paint_check(
+    c: Rect,
+    task: TaskState,
+    derived: bool,
+    faded: bool,
+    o: Point<Pixels>,
+    window: &mut Window,
+) {
     let u = c.w / CHECK_DESIGN;
     let tone = |rgb: (u8, u8, u8)| {
         let h = color(rgb);
@@ -390,26 +400,35 @@ fn paint_check(c: Rect, task: TaskState, faded: bool, o: Point<Pixels>, window: 
             h
         }
     };
-    if task == TaskState::ToDo {
+    if task == TaskState::ToDo || derived {
         let inner = c.inflate(-0.5 * u);
+        let (back, border) = if derived {
+            (CHECK_DERIVED_BACK, CHECK_ACCENT)
+        } else {
+            (CHECK_BACK, CHECK_BORDER)
+        };
         window.paint_quad(quad(
             bounds_of(inner, o),
             px((CHECK_RADIUS - 0.5) * u),
-            tone(CHECK_BACK),
+            tone(back),
             px(u.max(1.0)),
-            tone(CHECK_BORDER),
+            tone(border),
             BorderStyle::Solid,
         ));
+    }
+    if task == TaskState::ToDo {
         return;
     }
-    window.paint_quad(quad(
-        bounds_of(c, o),
-        px(CHECK_RADIUS * u),
-        tone(CHECK_ACCENT),
-        px(0.),
-        transparent_black(),
-        BorderStyle::Solid,
-    ));
+    if !derived {
+        window.paint_quad(quad(
+            bounds_of(c, o),
+            px(CHECK_RADIUS * u),
+            tone(CHECK_ACCENT),
+            px(0.),
+            transparent_black(),
+            BorderStyle::Solid,
+        ));
+    }
     let points: &[(f32, f32)] = if task == TaskState::OnGoing {
         &CHECK_BAR
     } else {
@@ -422,7 +441,14 @@ fn paint_check(c: Rect, task: TaskState, faded: bool, o: Point<Pixels>, window: 
         p.line_to(at(q));
     }
     if let Ok(path) = p.build() {
-        window.paint_path(path, tone((255, 255, 255)));
+        window.paint_path(
+            path,
+            tone(if derived {
+                CHECK_ACCENT
+            } else {
+                (255, 255, 255)
+            }),
+        );
     }
 }
 

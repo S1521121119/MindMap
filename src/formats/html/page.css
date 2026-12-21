@@ -76,6 +76,10 @@ ul { list-style: none; margin: 0; padding: 0; }
   content: ""; position: absolute; left: 3.5px; top: 1px; width: 3px; height: 6px;
   border: solid #fff; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg);
 }
+/* 推算父節點（狀態由待辦子節點決定）：外框款，白底藍框、藍色記號 */
+.check.derived { border-color: #005fb8; background: #fff; }
+.check.derived::before { background: #005fb8; }
+.check.done.derived::before { background: none; border-color: #005fb8; }
 .done-text { color: #808080; text-decoration: line-through; }
 
 .doc-icon {
