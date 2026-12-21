@@ -37,7 +37,10 @@ fn json_str(s: &str) -> String {
 fn write_list(nodes: &[Subtree], level: usize, out: &mut String) {
     let pad = "  ".repeat(level);
     for (i, n) in nodes.iter().enumerate() {
-        out.push_str(&format!("{pad}{{\r\n{pad}  \"name\": {}", json_str(&n.name)));
+        out.push_str(&format!(
+            "{pad}{{\r\n{pad}  \"name\": {}",
+            json_str(&n.name)
+        ));
         if let Some(uid) = n.uid {
             out.push_str(&format!(",\r\n{pad}  \"uid\": \"{uid}\""));
         }
@@ -80,13 +83,21 @@ pub fn parse(text: &str, rename_top: bool) -> Result<Parsed, String> {
         return Err(invalid("nodes 缺少或不是陣列"));
     };
     if version > VERSION {
-        return Err(format!("這個檔案是較新版本的 MindMap 建立的（version {version}），無法開啟。"));
+        return Err(format!(
+            "這個檔案是較新版本的 MindMap 建立的（version {version}），無法開啟。"
+        ));
     }
-    let mut ctx = Ctx { warnings: Warnings::default(), seen: HashSet::new() };
+    let mut ctx = Ctx {
+        warnings: Warnings::default(),
+        seen: HashSet::new(),
+    };
     let roots = ctx.list(nodes, &[], rename_top);
     Ok(Parsed {
         roots,
-        docs_dir: obj.get("docs_dir").and_then(Value::as_str).map(str::to_string),
+        docs_dir: obj
+            .get("docs_dir")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         warnings: ctx.warnings,
     })
 }
@@ -108,7 +119,11 @@ fn show(path: &[String]) -> String {
 
 fn nth(path: &[String], i: usize) -> String {
     let base = show(path);
-    if base.is_empty() { format!("(第 {i} 個子節點)") } else { format!("{base} (第 {i} 個子節點)") }
+    if base.is_empty() {
+        format!("(第 {i} 個子節點)")
+    } else {
+        format!("{base} (第 {i} 個子節點)")
+    }
 }
 
 impl Ctx {
@@ -116,12 +131,14 @@ impl Ctx {
         let mut out: Vec<Subtree> = Vec::new();
         for (i, item) in items.iter().enumerate() {
             let Value::Object(obj) = item else {
-                self.warnings.push(format!("節點資料格式不對，已略過：{}", nth(path, i + 1)));
+                self.warnings
+                    .push(format!("節點資料格式不對，已略過：{}", nth(path, i + 1)));
                 continue;
             };
             let name = obj.get("name").and_then(Value::as_str).map(normalize_name);
             let Some(mut name) = name.filter(|n| !n.is_empty() && !n.contains('|')) else {
-                self.warnings.push(format!("節點名稱無效，已略過：{}", nth(path, i + 1)));
+                self.warnings
+                    .push(format!("節點名稱無效，已略過：{}", nth(path, i + 1)));
                 continue;
             };
             if rename && out.iter().any(|s| s.name == name) {
@@ -133,17 +150,20 @@ impl Ctx {
                 }
                 let mut p = path.to_vec();
                 p.push(name.clone());
-                self.warnings.push(format!("同層有重複的名稱，已改名：{}", show(&p)));
+                self.warnings
+                    .push(format!("同層有重複的名稱，已改名：{}", show(&p)));
             }
             let mut my_path = path.to_vec();
             my_path.push(name.clone());
             let uid = match obj.get("uid").and_then(Value::as_str).and_then(Uid::parse) {
                 None => {
-                    self.warnings.push(format!("節點的 uid 無效，已重新產生：{}", show(&my_path)));
+                    self.warnings
+                        .push(format!("節點的 uid 無效，已重新產生：{}", show(&my_path)));
                     Uid::random()
                 }
                 Some(u) if !self.seen.insert(u) => {
-                    self.warnings.push(format!("節點的 uid 重複，已重新產生：{}", show(&my_path)));
+                    self.warnings
+                        .push(format!("節點的 uid 重複，已重新產生：{}", show(&my_path)));
                     Uid::random()
                 }
                 Some(u) => u,
@@ -153,11 +173,16 @@ impl Ctx {
                 None => Vec::new(),
                 Some(Value::Array(kids)) => self.list(kids, &my_path, true),
                 Some(_) => {
-                    self.warnings.push(format!("子節點清單格式不對，已略過：{}", show(&my_path)));
+                    self.warnings
+                        .push(format!("子節點清單格式不對，已略過：{}", show(&my_path)));
                     Vec::new()
                 }
             };
-            out.push(Subtree { name, uid: Some(uid), children });
+            out.push(Subtree {
+                name,
+                uid: Some(uid),
+                children,
+            });
         }
         out
     }
@@ -169,7 +194,10 @@ mod tests {
     use crate::tree::NodeId;
 
     fn uids(tree: &Tree) -> Vec<(NodeId, Uid)> {
-        tree.descendants(ROOT).into_iter().filter_map(|n| tree.uid(n).map(|u| (n, u))).collect()
+        tree.descendants(ROOT)
+            .into_iter()
+            .filter_map(|n| tree.uid(n).map(|u| (n, u)))
+            .collect()
     }
 
     fn sample() -> Tree {
@@ -188,8 +216,14 @@ mod tests {
         assert!(text.split("\r\n").all(|l| !l.contains('\n')));
         let (back, w) = read(&text).unwrap();
         assert!(w.is_empty());
-        let a: Vec<(String, String)> = uids(&t).iter().map(|&(n, u)| (t.path_names(n).join("/"), u.to_string())).collect();
-        let b: Vec<(String, String)> = uids(&back).iter().map(|&(n, u)| (back.path_names(n).join("/"), u.to_string())).collect();
+        let a: Vec<(String, String)> = uids(&t)
+            .iter()
+            .map(|&(n, u)| (t.path_names(n).join("/"), u.to_string()))
+            .collect();
+        let b: Vec<(String, String)> = uids(&back)
+            .iter()
+            .map(|&(n, u)| (back.path_names(n).join("/"), u.to_string()))
+            .collect();
         assert_eq!(a, b);
         assert_eq!(write(&back), text);
     }
@@ -200,7 +234,9 @@ mod tests {
         assert!(read(r#"{"format":"mindmap","nodes":[]}"#).is_err());
         assert!(read(r#"{"format":"mindmap","version":"1","nodes":[]}"#).is_err());
         assert!(read(r#"{"format":"mindmap","version":1,"nodes":{}}"#).is_err());
-        let newer = read(r#"{"format":"mindmap","version":2,"nodes":[]}"#).err().unwrap();
+        let newer = read(r#"{"format":"mindmap","version":2,"nodes":[]}"#)
+            .err()
+            .unwrap();
         assert!(newer.contains("version 2"));
     }
 
@@ -232,8 +268,15 @@ mod tests {
 
     #[test]
     fn clipboard_keeps_top_level_duplicates() {
-        let s = Subtree { name: "X".into(), uid: Some(Uid::random()), children: vec![] };
-        let s2 = Subtree { uid: Some(Uid::random()), ..s.clone() };
+        let s = Subtree {
+            name: "X".into(),
+            uid: Some(Uid::random()),
+            children: vec![],
+        };
+        let s2 = Subtree {
+            uid: Some(Uid::random()),
+            ..s.clone()
+        };
         let text = write_subtrees(&[s, s2], Some("D:\\a_docs"));
         let p = parse(&text, false).unwrap();
         assert_eq!(p.roots.len(), 2);

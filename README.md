@@ -1,6 +1,6 @@
 # MindMap
 
-用 Rust + [GPUI](https://www.gpui.rs/) 寫的 Windows 心智圖編輯器。整張圖可以只用鍵盤編輯，每個節點都能附一份 Markdown 文件，也能匯出成 PNG、CSV、樹狀文字或可互動的網頁。
+用 Rust + [GPUI](https://www.gpui.rs/) 寫的 Windows 心智圖編輯器。整張圖可以只用鍵盤編輯，每個節點都能附一份 Markdown 文件，也能匯出成 PNG、CSV、樹狀圖或可互動的網頁。
 
 ![主畫面](docs/images/overview.png)
 
@@ -17,7 +17,7 @@
 - **復原／重做**：所有樹的編輯都能復原。
 - **節點文件**：雙擊節點或按 `Ctrl+Enter`，會用系統預設的編輯器開啟這個節點的 Markdown 文件。文件存放在 `.mindmap` 檔旁邊的 `{檔名}_docs/` 資料夾。
 - **檔案格式**：以 `.mindmap` 原生格式存檔，也能開啟與匯入 CSV（支援用 `|` 展開多個項目），還可以把檔案直接拖進視窗開啟。
-- **匯出**：可以匯出 PNG 圖片（能直接複製到剪貼簿）、CSV、樹狀文字（`├─`、`└─`），以及網頁（.html）。
+- **匯出**：可以匯出 PNG 圖片（能直接複製到剪貼簿）、CSV、樹狀圖（`├─`、`└─`），以及網頁（.html）。
 
 ### 多選與顯示編號
 
@@ -27,9 +27,9 @@
 
 ![右鍵選單](docs/images/context-menu.png)
 
-### 匯出樹狀文字
+### 匯出樹狀圖
 
-![匯出樹狀文字](docs/images/export-text.png)
+![匯出樹狀圖](docs/images/export-text.png)
 
 ### 匯出網頁
 

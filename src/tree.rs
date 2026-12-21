@@ -28,7 +28,8 @@ impl Uid {
 
     /// 只接受剛好 32 個小寫十六進位字元。
     pub fn parse(text: &str) -> Option<Uid> {
-        let valid = text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let valid =
+            text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         if !valid {
             return None;
         }
@@ -157,7 +158,11 @@ impl Tree {
     /// 在兄弟間的位置（1 起算）；樹根與脫離節點為 0。
     pub fn sibling_number(&self, id: NodeId) -> usize {
         match self.parent(id) {
-            Some(p) => self.children(p).iter().position(|&c| c == id).map_or(0, |i| i + 1),
+            Some(p) => self
+                .children(p)
+                .iter()
+                .position(|&c| c == id)
+                .map_or(0, |i| i + 1),
             None => 0,
         }
     }
@@ -209,7 +214,10 @@ impl Tree {
     }
 
     pub fn path_names(&self, id: NodeId) -> Vec<&str> {
-        self.full_path(id).into_iter().map(|n| self.name(n)).collect()
+        self.full_path(id)
+            .into_iter()
+            .map(|n| self.name(n))
+            .collect()
     }
 
     /// 前序走訪，不含自己。
@@ -232,13 +240,20 @@ impl Tree {
     }
 
     pub fn leaves(&self) -> Vec<NodeId> {
-        self.descendants(ROOT).into_iter().filter(|&n| !self.has_children(n)).collect()
+        self.descendants(ROOT)
+            .into_iter()
+            .filter(|&n| !self.has_children(n))
+            .collect()
     }
 
     /// 所有葉節點深度的最大值；空樹為 0。
     pub fn height(&self) -> usize {
         fn walk(tree: &Tree, id: NodeId, depth: usize) -> usize {
-            tree.children(id).iter().map(|&c| walk(tree, c, depth + 1)).max().unwrap_or(depth)
+            tree.children(id)
+                .iter()
+                .map(|&c| walk(tree, c, depth + 1))
+                .max()
+                .unwrap_or(depth)
         }
         walk(self, ROOT, 0)
     }
@@ -286,7 +301,10 @@ impl Tree {
         if names.is_empty() {
             return None;
         }
-        if names.iter().any(|n| n.as_ref().trim().is_empty() || n.as_ref().contains('|')) {
+        if names
+            .iter()
+            .any(|n| n.as_ref().trim().is_empty() || n.as_ref().contains('|'))
+        {
             return None;
         }
         let mut cur = ROOT;
@@ -299,7 +317,9 @@ impl Tree {
     /// 從父節點移除；節點與子孫保留，只是脫離。
     pub fn detach(&mut self, id: NodeId) {
         assert!(id != ROOT, "樹根不能 detach");
-        let Some(parent) = self.parent(id) else { return };
+        let Some(parent) = self.parent(id) else {
+            return;
+        };
         let name = self.name(id).to_string();
         let p = self.node_mut(parent);
         p.children.retain(|&c| c != id);
@@ -310,9 +330,15 @@ impl Tree {
     /// 把脫離的節點原封不動接回去，位置夾到頭或尾。
     pub fn attach_at(&mut self, parent: NodeId, position: usize, id: NodeId) {
         assert!(self.is_detached(id), "只能接回脫離的節點");
-        assert!(id != parent && !self.is_descendant_of(parent, id), "不能接到自己底下");
+        assert!(
+            id != parent && !self.is_descendant_of(parent, id),
+            "不能接到自己底下"
+        );
         let name = self.name(id).to_string();
-        assert!(self.child_by_name(parent, &name).is_none(), "同層名稱重複：{name}");
+        assert!(
+            self.child_by_name(parent, &name).is_none(),
+            "同層名稱重複：{name}"
+        );
         let p = self.node_mut(parent);
         let at = position.min(p.children.len());
         p.children.insert(at, id);
@@ -340,7 +366,11 @@ impl Tree {
         Subtree {
             name: self.name(id).to_string(),
             uid: self.uid(id),
-            children: self.children(id).iter().map(|&c| self.snapshot(c)).collect(),
+            children: self
+                .children(id)
+                .iter()
+                .map(|&c| self.snapshot(c))
+                .collect(),
         }
     }
 
@@ -405,14 +435,25 @@ impl Tree {
         ids.iter()
             .copied()
             .filter(|&n| self.contains(n))
-            .filter(|&n| !self.full_path(n).iter().rev().skip(1).any(|a| set.contains(a)))
+            .filter(|&n| {
+                !self
+                    .full_path(n)
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .any(|a| set.contains(a))
+            })
             .filter(|&n| seen.insert(n))
             .collect()
     }
 
     /// 前序位置（排序用）。
     pub fn preorder_index(&self) -> HashMap<NodeId, usize> {
-        self.descendants(ROOT).into_iter().enumerate().map(|(i, n)| (n, i)).collect()
+        self.descendants(ROOT)
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| (n, i))
+            .collect()
     }
 }
 
@@ -426,7 +467,14 @@ mod tests {
         let s = u.to_string();
         assert_eq!(s.len(), 32);
         assert_eq!(Uid::parse(&s), Some(u));
-        assert_eq!(Uid::parse(&s.to_uppercase()), if s.chars().any(|c| c.is_ascii_alphabetic()) { None } else { Some(u) });
+        assert_eq!(
+            Uid::parse(&s.to_uppercase()),
+            if s.chars().any(|c| c.is_ascii_alphabetic()) {
+                None
+            } else {
+                Some(u)
+            }
+        );
         assert_eq!(Uid::parse("abc"), None);
     }
 

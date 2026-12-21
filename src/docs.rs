@@ -9,7 +9,10 @@ use crate::tree::Uid;
 
 /// `{資料夾}/{主檔名}_docs`。
 pub fn docs_dir(file: &Path) -> PathBuf {
-    let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = file
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
     file.with_file_name(format!("{stem}_docs"))
 }
 
@@ -23,7 +26,9 @@ fn uid_of_file(name: &str) -> Option<Uid> {
 
 /// 列出文件資料夾裡檔名是 `{32 個小寫十六進位字元}.md` 的檔案（不走訪樹）。
 pub fn scan(dir: Option<&Path>) -> HashSet<Uid> {
-    let Some(entries) = dir.and_then(|d| fs::read_dir(d).ok()) else { return HashSet::new() };
+    let Some(entries) = dir.and_then(|d| fs::read_dir(d).ok()) else {
+        return HashSet::new();
+    };
     entries
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
@@ -38,7 +43,9 @@ pub fn ensure_doc(dir: &Path, uid: Uid, name: &str) -> Result<PathBuf, String> {
         return Ok(path);
     }
     let result = fs::create_dir_all(dir).and_then(|_| fs::write(&path, format!("# {name}\r\n")));
-    result.map(|_| path.clone()).map_err(|e| format!("無法建立文件：{}\n{e}", path.display()))
+    result
+        .map(|_| path.clone())
+        .map_err(|e| format!("無法建立文件：{}\n{e}", path.display()))
 }
 
 /// 刪除節點文件：Windows 上移到資源回收筒（可以還原），其他平台直接刪除。文件本來就不在時視為成功。
@@ -53,7 +60,10 @@ pub fn delete_doc(dir: &Path, uid: Uid) -> Result<(), String> {
 #[cfg(windows)]
 fn recycle(path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW, SHFileOperationW};
+    use windows::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
+        SHFileOperationW,
+    };
     use windows::core::PCWSTR;
 
     // pFrom 是以兩個 NUL 結尾的路徑清單。
@@ -93,11 +103,22 @@ impl CopyReport {
     pub fn warning(&self) -> Option<String> {
         let mut parts = Vec::new();
         if self.unsaved > 0 {
-            parts.push(format!("目前的文件還沒存檔，有 {} 份文件沒有複製。", self.unsaved));
+            parts.push(format!(
+                "目前的文件還沒存檔，有 {} 份文件沒有複製。",
+                self.unsaved
+            ));
         }
         if !self.failed.is_empty() {
-            let list: Vec<String> = self.failed.iter().map(|p| p.display().to_string()).collect();
-            parts.push(format!("有 {} 份文件無法複製：\n{}", self.failed.len(), list.join("\n")));
+            let list: Vec<String> = self
+                .failed
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            parts.push(format!(
+                "有 {} 份文件無法複製：\n{}",
+                self.failed.len(),
+                list.join("\n")
+            ));
         }
         (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
@@ -130,7 +151,9 @@ pub fn copy_all(old: &Path, new: &Path) -> Result<(), String> {
     if old == new {
         return Ok(());
     }
-    let Ok(entries) = fs::read_dir(old) else { return Ok(()) };
+    let Ok(entries) = fs::read_dir(old) else {
+        return Ok(());
+    };
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if uid_of_file(&name).is_none() || !e.path().is_file() {
@@ -145,8 +168,14 @@ pub fn copy_all(old: &Path, new: &Path) -> Result<(), String> {
 
 /// 不毀掉原檔的寫檔：先寫同資料夾的暫存檔並 flush，再取代目標。失敗時刪掉暫存檔。
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let temp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
     let result = (|| {
         let mut f = fs::File::create(&temp)?;
@@ -168,7 +197,10 @@ mod tests {
 
     #[test]
     fn docs_dir_uses_stem() {
-        assert_eq!(docs_dir(Path::new("D:/work/plan.mindmap")), Path::new("D:/work/plan_docs"));
+        assert_eq!(
+            docs_dir(Path::new("D:/work/plan.mindmap")),
+            Path::new("D:/work/plan_docs")
+        );
     }
 
     #[test]
@@ -182,7 +214,11 @@ mod tests {
         ensure_doc(&dir, u, "Other").unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), "edited");
         fs::write(dir.join("notes.md"), "x").unwrap();
-        fs::write(dir.join(format!("{}.md", u.to_string().to_uppercase())), "x").ok();
+        fs::write(
+            dir.join(format!("{}.md", u.to_string().to_uppercase())),
+            "x",
+        )
+        .ok();
         assert_eq!(scan(Some(&dir)), HashSet::from([u]));
         assert!(scan(None).is_empty());
     }

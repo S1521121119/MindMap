@@ -49,7 +49,12 @@ impl Document {
     }
 
     /// 載入樹。樹是空的時補一個 `Root` 並選取它（§10.5 第 4～5 步）。
-    pub fn from_tree(mut tree: Tree, file_path: Option<PathBuf>, display_name: String, csv_source: Option<PathBuf>) -> Self {
+    pub fn from_tree(
+        mut tree: Tree,
+        file_path: Option<PathBuf>,
+        display_name: String,
+        csv_source: Option<PathBuf>,
+    ) -> Self {
         let mut selection = None;
         if tree.is_empty() {
             let root = tree.new_node(ROOT_NAME.into(), Uid::random());
@@ -110,7 +115,12 @@ impl Document {
         }
     }
 
-    fn edited(&mut self, action: EditAction, nodes: Vec<NodeId>, select: Option<NodeId>) -> TreeEdited {
+    fn edited(
+        &mut self,
+        action: EditAction,
+        nodes: Vec<NodeId>,
+        select: Option<NodeId>,
+    ) -> TreeEdited {
         self.select(select);
         self.dirty = true;
         TreeEdited { action, nodes }
@@ -131,7 +141,11 @@ impl Document {
         let id = self.tree.new_node(name, Uid::random());
         let pos = position.min(self.tree.children(parent).len());
         self.tree.attach_at(parent, pos, id);
-        self.history.record(Step::Structure { parent, items: vec![(pos, id)], inserted: true });
+        self.history.record(Step::Structure {
+            parent,
+            items: vec![(pos, id)],
+            inserted: true,
+        });
         Some(self.edited(EditAction::Insert, vec![id], Some(id)))
     }
 
@@ -190,7 +204,11 @@ impl Document {
                     .find(|&n| self.tree.uid(n) == Some(copy))
             })
             .or(nodes.first().copied());
-        self.history.record(Step::Structure { parent, items, inserted: true });
+        self.history.record(Step::Structure {
+            parent,
+            items,
+            inserted: true,
+        });
         Some((self.edited(EditAction::Paste, nodes, focus), map))
     }
 
@@ -213,9 +231,16 @@ impl Document {
             for &(_, n) in items.iter() {
                 self.tree.detach(n);
             }
-            self.history.record(Step::Structure { parent: *parent, items: items.clone(), inserted: false });
+            self.history.record(Step::Structure {
+                parent: *parent,
+                items: items.clone(),
+                inserted: false,
+            });
         }
-        let min_pos = groups.iter().find(|(p, _)| *p == first_parent).map_or(0, |(_, items)| items[0].0);
+        let min_pos = groups
+            .iter()
+            .find(|(p, _)| *p == first_parent)
+            .map_or(0, |(_, items)| items[0].0);
         let siblings = self.tree.children(first_parent);
         let mut select = if let Some(&s) = siblings.get(min_pos).or(siblings.last()) {
             Some(s)
@@ -228,7 +253,11 @@ impl Document {
         if self.tree.is_empty() {
             let root = self.tree.new_node(ROOT_NAME.into(), Uid::random());
             self.tree.attach_at(ROOT, 0, root);
-            self.history.record(Step::Structure { parent: ROOT, items: vec![(0, root)], inserted: true });
+            self.history.record(Step::Structure {
+                parent: ROOT,
+                items: vec![(0, root)],
+                inserted: true,
+            });
             select = Some(root);
         }
         self.history.end();
@@ -236,28 +265,44 @@ impl Document {
     }
 
     /// §3.5 的 No-op 判斷與調整後的插入位置；不合法時回傳 None。
-    pub fn move_target(&self, nodes: &[NodeId], parent: NodeId, position: usize) -> Option<(Vec<NodeId>, usize, bool)> {
+    pub fn move_target(
+        &self,
+        nodes: &[NodeId],
+        parent: NodeId,
+        position: usize,
+    ) -> Option<(Vec<NodeId>, usize, bool)> {
         if !self.parent_ok(parent) || nodes.iter().any(|&n| !self.tree.contains(n)) {
             return None;
         }
         let tops = self.tree.top_level(nodes);
-        if tops.is_empty() || tops.iter().any(|&t| t == parent || self.tree.is_descendant_of(parent, t)) {
+        if tops.is_empty()
+            || tops
+                .iter()
+                .any(|&t| t == parent || self.tree.is_descendant_of(parent, t))
+        {
             return None;
         }
         let clamped = position.min(self.tree.children(parent).len());
         let before = tops
             .iter()
-            .filter(|&&t| self.tree.parent(t) == Some(parent) && self.tree.sibling_number(t) - 1 < clamped)
+            .filter(|&&t| {
+                self.tree.parent(t) == Some(parent) && self.tree.sibling_number(t) - 1 < clamped
+            })
             .count();
         let insert_at = clamped - before;
-        let noop = tops
-            .iter()
-            .enumerate()
-            .all(|(i, &t)| self.tree.parent(t) == Some(parent) && self.tree.sibling_number(t) - 1 == insert_at + i);
+        let noop = tops.iter().enumerate().all(|(i, &t)| {
+            self.tree.parent(t) == Some(parent) && self.tree.sibling_number(t) - 1 == insert_at + i
+        });
         Some((tops, insert_at, noop))
     }
 
-    pub fn move_nodes(&mut self, nodes: &[NodeId], parent: NodeId, position: usize, primary: Option<NodeId>) -> Option<TreeEdited> {
+    pub fn move_nodes(
+        &mut self,
+        nodes: &[NodeId],
+        parent: NodeId,
+        position: usize,
+        primary: Option<NodeId>,
+    ) -> Option<TreeEdited> {
         let (tops, insert_at, noop) = self.move_target(nodes, parent, position)?;
         if noop {
             return None;
@@ -285,7 +330,9 @@ impl Document {
             r.to_name = name;
         }
         self.history.record(Step::Move(recs));
-        let select = primary.filter(|&p| self.tree.contains(p)).or(tops.first().copied());
+        let select = primary
+            .filter(|&p| self.tree.contains(p))
+            .or(tops.first().copied());
         Some(self.edited(EditAction::Move, tops, select))
     }
 
@@ -309,7 +356,10 @@ impl Document {
             })
             .collect();
         let mut common = 0;
-        while chains.iter().all(|c| c.len() > common && c[common] == chains[0][common]) {
+        while chains
+            .iter()
+            .all(|c| c.len() > common && c[common] == chains[0][common])
+        {
             common += 1;
         }
         let p = chains[0][common - 1];
@@ -344,8 +394,18 @@ impl Document {
             r.to_index = i;
             r.to_name = n;
         }
-        self.history.record(Step::Wrap { group, parent: p, index: group_index, name: group_name, recs });
-        Ok(Some(self.edited(EditAction::Group, vec![group], Some(group))))
+        self.history.record(Step::Wrap {
+            group,
+            parent: p,
+            index: group_index,
+            name: group_name,
+            recs,
+        });
+        Ok(Some(self.edited(
+            EditAction::Group,
+            vec![group],
+            Some(group),
+        )))
     }
 
     /// 群組取名：最新一步就是這次的 Wrap 且名稱還沒改過時直接改名、不另記一步。
@@ -379,7 +439,9 @@ impl Document {
 
     /// 有歷史的取消選取。
     pub fn deselect(&mut self) -> bool {
-        let Some(sel) = self.selection() else { return false };
+        let Some(sel) = self.selection() else {
+            return false;
+        };
         self.history.record(Step::Deselect(sel));
         self.selection = None;
         true
@@ -395,7 +457,11 @@ impl Document {
         self.after_history(r, EditAction::Redo)
     }
 
-    fn after_history(&mut self, r: crate::history::Applied, action: EditAction) -> Option<TreeEdited> {
+    fn after_history(
+        &mut self,
+        r: crate::history::Applied,
+        action: EditAction,
+    ) -> Option<TreeEdited> {
         if r.clears_selection {
             self.selection = None;
         }
@@ -428,7 +494,11 @@ mod tests {
     }
 
     fn names(d: &Document, p: NodeId) -> Vec<String> {
-        d.tree().children(p).iter().map(|&c| d.tree().name(c).to_string()).collect()
+        d.tree()
+            .children(p)
+            .iter()
+            .map(|&c| d.tree().name(c).to_string())
+            .collect()
     }
 
     #[test]
@@ -533,7 +603,10 @@ mod tests {
         let (mut d, [root, i1, ..]) = test_doc();
         let snap = d.tree().snapshot(i1);
         let (e, map) = d.paste(root, 0, &[snap.clone(), snap], None).unwrap();
-        assert_eq!(names(&d, root)[..3], ["Item 01 - 2", "Item 01 - 3", "Item 01"]);
+        assert_eq!(
+            names(&d, root)[..3],
+            ["Item 01 - 2", "Item 01 - 3", "Item 01"]
+        );
         assert_eq!(map.len(), 2);
         assert_ne!(map[0].1, map[0].0);
         assert_eq!(e.nodes.len(), 2);

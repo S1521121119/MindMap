@@ -39,7 +39,11 @@ impl Snapshot {
             return None;
         }
         // 擴充平面的字佔兩個 UTF-16 單位。
-        let len = if (0xD800..0xDC00).contains(&self.comp[at]) { 2 } else { 1 };
+        let len = if (0xD800..0xDC00).contains(&self.comp[at]) {
+            2
+        } else {
+            1
+        };
         Some(at..(at + len).min(self.comp.len()))
     }
 }
@@ -47,12 +51,12 @@ impl Snapshot {
 /// 目前焦點視窗的組字狀態；沒有在組字時為 None。
 #[cfg(windows)]
 pub fn snapshot() -> Option<Snapshot> {
+    use windows::Win32::UI::Input::Ime::HIMC;
     use windows::Win32::UI::Input::Ime::{
-        GCS_COMPATTR, GCS_COMPCLAUSE, GCS_COMPSTR, GCS_CURSORPOS, IME_COMPOSITION_STRING, ImmGetCompositionStringW, ImmGetContext,
-        ImmReleaseContext,
+        GCS_COMPATTR, GCS_COMPCLAUSE, GCS_COMPSTR, GCS_CURSORPOS, IME_COMPOSITION_STRING,
+        ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
-    use windows::Win32::UI::Input::Ime::HIMC;
 
     unsafe fn bytes(himc: HIMC, kind: IME_COMPOSITION_STRING) -> Vec<u8> {
         let len = unsafe { ImmGetCompositionStringW(himc, kind, None, 0) };
@@ -60,7 +64,9 @@ pub fn snapshot() -> Option<Snapshot> {
             return Vec::new();
         }
         let mut buf = vec![0u8; len as usize];
-        let got = unsafe { ImmGetCompositionStringW(himc, kind, Some(buf.as_mut_ptr().cast()), len as u32) };
+        let got = unsafe {
+            ImmGetCompositionStringW(himc, kind, Some(buf.as_mut_ptr().cast()), len as u32)
+        };
         buf.truncate(got.max(0) as usize);
         buf
     }
@@ -74,11 +80,17 @@ pub fn snapshot() -> Option<Snapshot> {
         if himc.is_invalid() {
             return None;
         }
-        let comp: Vec<u16> = bytes(himc, GCS_COMPSTR).chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let comp: Vec<u16> = bytes(himc, GCS_COMPSTR)
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
         let snap = Snapshot {
             attrs: bytes(himc, GCS_COMPATTR),
             cursor: ImmGetCompositionStringW(himc, GCS_CURSORPOS, None, 0),
-            clauses: bytes(himc, GCS_COMPCLAUSE).chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+            clauses: bytes(himc, GCS_COMPCLAUSE)
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
             comp,
         };
         let _ = ImmReleaseContext(hwnd, himc);
@@ -124,7 +136,11 @@ pub fn log(snap: Option<&Snapshot>, marked: Option<&Range<usize>>, rects: usize)
     if changed {
         use std::io::Write;
         let path = std::env::temp_dir().join("mindmap-ime.log");
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
             let _ = writeln!(f, "{} {line}", chrono::Local::now().format("%H:%M:%S%.3f"));
         }
     }
@@ -135,11 +151,19 @@ mod tests {
     use super::Snapshot;
 
     fn snap(attrs: &[u8]) -> Snapshot {
-        Snapshot { comp: vec![0x4e00; attrs.len()], attrs: attrs.to_vec(), cursor: attrs.len() as i32, ..Default::default() }
+        Snapshot {
+            comp: vec![0x4e00; attrs.len()],
+            attrs: attrs.to_vec(),
+            cursor: attrs.len() as i32,
+            ..Default::default()
+        }
     }
 
     fn at(attrs: &[u8], cursor: i32) -> Snapshot {
-        Snapshot { cursor, ..snap(attrs) }
+        Snapshot {
+            cursor,
+            ..snap(attrs)
+        }
     }
 
     /// Microsoft 注音：沒有目標子句，用組字游標決定選到的字。

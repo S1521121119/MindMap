@@ -25,7 +25,10 @@ fn split_rows(text: &str) -> Vec<Row> {
         cells.push(std::mem::take(cell));
         let trimmed: Vec<String> = cells.drain(..).map(|c| c.trim().to_string()).collect();
         if trimmed.iter().any(|c| !c.is_empty()) {
-            rows.push(Row { line: row_line, cells: trimmed });
+            rows.push(Row {
+                line: row_line,
+                cells: trimmed,
+            });
         }
     };
 
@@ -83,7 +86,13 @@ pub fn decode(bytes: &[u8]) -> String {
     let utf16 = |rest: &[u8], le: bool| {
         let units: Vec<u16> = rest
             .chunks_exact(2)
-            .map(|p| if le { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) })
+            .map(|p| {
+                if le {
+                    u16::from_le_bytes([p[0], p[1]])
+                } else {
+                    u16::from_be_bytes([p[0], p[1]])
+                }
+            })
             .collect();
         String::from_utf16_lossy(&units)
     };
@@ -105,7 +114,9 @@ pub fn parse(text: &str, warn_header: bool) -> (Tree, Warnings) {
         if head.eq_ignore_ascii_case("Level1") {
             rows.remove(0);
         } else if warn_header {
-            warnings.push(format!("第一列不是表頭（預期 'Level1'，實際 '{head}'），已當成資料處理。"));
+            warnings.push(format!(
+                "第一列不是表頭（預期 'Level1'，實際 '{head}'），已當成資料處理。"
+            ));
         }
     }
 
@@ -131,7 +142,9 @@ pub fn parse(text: &str, warn_header: bool) -> (Tree, Warnings) {
             }
             options.push(parts);
         }
-        let count = options.iter().try_fold(1usize, |acc, o| acc.checked_mul(o.len()));
+        let count = options
+            .iter()
+            .try_fold(1usize, |acc, o| acc.checked_mul(o.len()));
         let count = match count {
             Some(c) if c <= MAX_PATHS => c,
             other => {
@@ -146,7 +159,10 @@ pub fn parse(text: &str, warn_header: bool) -> (Tree, Warnings) {
         total += count;
         if total > MAX_PATHS {
             let mut w = Warnings::default();
-            w.push(format!("展開後的路徑總數超過上限 {}（處理到第 {} 列），已放棄整份內容。", MAX_PATHS, row.line));
+            w.push(format!(
+                "展開後的路徑總數超過上限 {}（處理到第 {} 列），已放棄整份內容。",
+                MAX_PATHS, row.line
+            ));
             // 保留之前的警告，再加上這一則。
             warnings.extend(w);
             return (Tree::new(), warnings);
@@ -166,7 +182,10 @@ pub fn parse(text: &str, warn_header: bool) -> (Tree, Warnings) {
                 } else if gap_level.is_none() {
                     path.push(name);
                 } else if let Some(level) = gap_level {
-                    warnings.push(format!("第 {} 列：第 {} 層是空的，但後面還有資料；空欄之後的欄位已略過。", row.line, level));
+                    warnings.push(format!(
+                        "第 {} 列：第 {} 層是空的，但後面還有資料；空欄之後的欄位已略過。",
+                        row.line, level
+                    ));
                     break;
                 }
             }
@@ -198,7 +217,11 @@ fn escape(cell: &str) -> String {
 pub fn write(tree: &Tree) -> Result<String, String> {
     let leaves = tree.leaves();
     if leaves.len() > MAX_PATHS {
-        return Err(format!("葉節點有 {} 個，超過 CSV 的上限 {}，無法寫出。", leaves.len(), MAX_PATHS));
+        return Err(format!(
+            "葉節點有 {} 個，超過 CSV 的上限 {}，無法寫出。",
+            leaves.len(),
+            MAX_PATHS
+        ));
     }
     let width = tree.height().max(1);
     let mut out = String::new();
@@ -207,7 +230,9 @@ pub fn write(tree: &Tree) -> Result<String, String> {
     out.push_str("\r\n");
     for leaf in leaves {
         let path = tree.path_names(leaf);
-        let cells: Vec<String> = (0..width).map(|i| path.get(i).map_or(String::new(), |n| escape(n))).collect();
+        let cells: Vec<String> = (0..width)
+            .map(|i| path.get(i).map_or(String::new(), |n| escape(n)))
+            .collect();
         out.push_str(&cells.join(","));
         out.push_str("\r\n");
     }
@@ -232,7 +257,11 @@ mod tests {
     fn shape(tree: &Tree, id: NodeId) -> String {
         let kids: Vec<String> = tree.children(id).iter().map(|&c| shape(tree, c)).collect();
         let name = tree.name(id);
-        if kids.is_empty() { name.to_string() } else { format!("{name}({})", kids.join(",")) }
+        if kids.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name}({})", kids.join(","))
+        }
     }
 
     #[test]

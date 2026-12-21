@@ -32,7 +32,9 @@ impl Geom {
         if layout.boxes.is_empty() || layout.width <= 0.0 || layout.height <= 0.0 {
             return None;
         }
-        let scale = ((MAX_W - 2.0 * PAD) / layout.width).min((MAX_H - 2.0 * PAD) / layout.height).min(MAX_SCALE);
+        let scale = ((MAX_W - 2.0 * PAD) / layout.width)
+            .min((MAX_H - 2.0 * PAD) / layout.height)
+            .min(MAX_SCALE);
         let w = (layout.width * scale + 2.0 * PAD).max(MIN_W);
         let h = (layout.height * scale + 2.0 * PAD).max(MIN_H);
         if view_w < w + 2.0 * MARGIN || view_h < h + 2.0 * MARGIN {
@@ -48,12 +50,20 @@ impl Geom {
     }
 
     fn to_mini(self, r: Rect) -> Rect {
-        Rect::new(self.content_x + r.x * self.scale, self.content_y + r.y * self.scale, r.w * self.scale, r.h * self.scale)
+        Rect::new(
+            self.content_x + r.x * self.scale,
+            self.content_y + r.y * self.scale,
+            r.w * self.scale,
+            r.h * self.scale,
+        )
     }
 
     /// 小地圖上的點換成圖座標。
     fn to_graph(self, x: f32, y: f32) -> (f32, f32) {
-        ((x - self.content_x) / self.scale, (y - self.content_y) / self.scale)
+        (
+            (x - self.content_x) / self.scale,
+            (y - self.content_y) / self.scale,
+        )
     }
 }
 
@@ -66,13 +76,21 @@ impl MapView {
     /// 畫面看得到的範圍（圖座標）。
     fn visible_graph_rect(&self) -> Rect {
         let (vw, vh) = self.view_size();
-        Rect::new(-self.origin.0, -(self.origin.1 + self.center_offset()), vw, vh)
+        Rect::new(
+            -self.origin.0,
+            -(self.origin.1 + self.center_offset()),
+            vw,
+            vh,
+        )
     }
 
     /// 把畫面中心移到小地圖上的這一點（畫布座標）。
     fn minimap_pan_to(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(g) = self.minimap_geom() else { return };
-        let local = (f32::from(p.x - self.viewport.origin.x), f32::from(p.y - self.viewport.origin.y));
+        let local = (
+            f32::from(p.x - self.viewport.origin.x),
+            f32::from(p.y - self.viewport.origin.y),
+        );
         let (gx, gy) = g.to_graph(local.0, local.1);
         let (vw, vh) = self.view_size();
         let center = self.center_offset();
@@ -92,7 +110,14 @@ impl MapView {
             move |bounds, hitbox, window, _cx| {
                 // 畫布座標 → 視窗座標：元素左上角是 (r.x, r.y)。
                 let o = point(bounds.origin.x - px(r.x), bounds.origin.y - px(r.y));
-                window.paint_quad(quad(bounds, px(3.), color_a((255, 255, 255), 0.92), px(1.), color((150, 150, 150)), BorderStyle::Solid));
+                window.paint_quad(quad(
+                    bounds,
+                    px(3.),
+                    color_a((255, 255, 255), 0.92),
+                    px(1.),
+                    color((150, 150, 150)),
+                    BorderStyle::Solid,
+                ));
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
                     for b in layout.boxes.iter().filter(|b| b.kind == BoxKind::Normal) {
                         let pair = LEVEL_COLORS[b.depth % LEVEL_COLORS.len()];
@@ -104,14 +129,24 @@ impl MapView {
                     }
                     // 看得到的範圍可能比整張圖大：框限制在小地圖內，四邊都看得到。
                     let v = clamp_rect(g.to_mini(visible), r.inflate(-1.0));
-                    window.paint_quad(quad(bounds_of(v, o), px(0.), color_a(ACCENT, 0.12), px(1.5), color(ACCENT), BorderStyle::Solid));
+                    window.paint_quad(quad(
+                        bounds_of(v, o),
+                        px(0.),
+                        color_a(ACCENT, 0.12),
+                        px(1.5),
+                        color(ACCENT),
+                        BorderStyle::Solid,
+                    ));
                 });
                 window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
 
                 let v = view.clone();
                 let hb = hitbox.clone();
                 window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Bubble && e.button == MouseButton::Left && hb.is_hovered(window) {
+                    if phase == DispatchPhase::Bubble
+                        && e.button == MouseButton::Left
+                        && hb.is_hovered(window)
+                    {
                         v.update(cx, |this, cx| {
                             this.minimap_drag = true;
                             this.minimap_pan_to(e.position, cx);
@@ -141,7 +176,17 @@ impl MapView {
             },
         )
         .size_full();
-        Some(div().absolute().left(px(r.x)).top(px(r.y)).w(px(r.w)).h(px(r.h)).shadow_md().child(el).into_any_element())
+        Some(
+            div()
+                .absolute()
+                .left(px(r.x))
+                .top(px(r.y))
+                .w(px(r.w))
+                .h(px(r.h))
+                .shadow_md()
+                .child(el)
+                .into_any_element(),
+        )
     }
 }
 

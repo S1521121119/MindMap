@@ -50,9 +50,18 @@ pub enum Cmd {
 }
 
 pub enum Entry {
-    Item { label: String, shortcut: &'static str, enabled: bool, checked: Option<bool>, cmd: Cmd },
+    Item {
+        label: String,
+        shortcut: &'static str,
+        enabled: bool,
+        checked: Option<bool>,
+        cmd: Cmd,
+    },
     /// 子選單：滑鼠移過、`→`、`Enter` 或便捷鍵展開。
-    Sub { label: String, entries: Vec<Entry> },
+    Sub {
+        label: String,
+        entries: Vec<Entry>,
+    },
     Sep,
 }
 
@@ -67,22 +76,39 @@ impl Entry {
 
     fn mnemonic(&self) -> Option<char> {
         match self {
-            Entry::Item { label, .. } | Entry::Sub { label, .. } => parse_label(label).1.map(|(_, c)| c),
+            Entry::Item { label, .. } | Entry::Sub { label, .. } => {
+                parse_label(label).1.map(|(_, c)| c)
+            }
             Entry::Sep => None,
         }
     }
 }
 
 fn item(label: &str, shortcut: &'static str, enabled: bool, cmd: Cmd) -> Entry {
-    Entry::Item { label: label.to_string(), shortcut, enabled, checked: None, cmd }
+    Entry::Item {
+        label: label.to_string(),
+        shortcut,
+        enabled,
+        checked: None,
+        cmd,
+    }
 }
 
 fn check(label: &str, shortcut: &'static str, on: bool, cmd: Cmd) -> Entry {
-    Entry::Item { label: label.to_string(), shortcut, enabled: true, checked: Some(on), cmd }
+    Entry::Item {
+        label: label.to_string(),
+        shortcut,
+        enabled: true,
+        checked: Some(on),
+        cmd,
+    }
 }
 
 fn sub(label: &str, entries: Vec<Entry>) -> Entry {
-    Entry::Sub { label: label.to_string(), entries }
+    Entry::Sub {
+        label: label.to_string(),
+        entries,
+    }
 }
 
 /// 拆出顯示文字與便捷鍵：`"開新檔案(&N)"` → `("開新檔案(N)", Some((位元組位置, 'n')))`。
@@ -110,7 +136,11 @@ fn label_text(label: &str, cues: bool) -> StyledText {
     let (text, mnemonic) = parse_label(label);
     let underline = mnemonic.filter(|_| cues).map(|(at, c)| {
         let style = HighlightStyle {
-            underline: Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false }),
+            underline: Some(UnderlineStyle {
+                thickness: px(1.),
+                color: None,
+                wavy: false,
+            }),
             ..Default::default()
         };
         (at..at + c.len_utf8(), style)
@@ -161,13 +191,20 @@ const BAR_TITLE_W: f32 = 64.0;
 /// 字母對應的功能表（`Alt+字母`，或單按 `Alt` 後的字母）。
 pub fn bar_for_mnemonic(key: &str) -> Option<usize> {
     let mut chars = key.chars();
-    let c = chars.next().filter(|_| chars.next().is_none())?.to_ascii_lowercase();
-    BAR_TITLES.iter().position(|t| parse_label(t).1.is_some_and(|(_, m)| m == c))
+    let c = chars
+        .next()
+        .filter(|_| chars.next().is_none())?
+        .to_ascii_lowercase();
+    BAR_TITLES
+        .iter()
+        .position(|t| parse_label(t).1.is_some_and(|(_, m)| m == c))
 }
 
 /// `Alt+字母` 對應的功能表。
 pub fn bar_for_key(key: &str, m: &Modifiers) -> Option<usize> {
-    (m.alt && !m.control && !m.shift && !m.platform).then(|| bar_for_mnemonic(key)).flatten()
+    (m.alt && !m.control && !m.shift && !m.platform)
+        .then(|| bar_for_mnemonic(key))
+        .flatten()
 }
 
 /// 從 `cur` 往 `step` 方向找下一個可用項目，頭尾相接。
@@ -204,15 +241,35 @@ impl OpenMenu {
                 Entry::Sep,
                 item("剪下(&T)", "Ctrl+X", has_target, Cmd::Cut),
                 item("複製(&C)", "Ctrl+C", has_target, Cmd::Copy),
-                item("貼上(&P)", "Ctrl+V", view.has_clipboard_nodes(cx), Cmd::Paste(PasteMode::After)),
+                item(
+                    "貼上(&P)",
+                    "Ctrl+V",
+                    view.has_clipboard_nodes(cx),
+                    Cmd::Paste(PasteMode::After),
+                ),
                 item("刪除(&D)", "Del", has_target, Cmd::Delete),
                 item("全選(&A)", "Ctrl+A", true, Cmd::SelectAll),
                 Entry::Sep,
-                item("插入(&I)", "Enter", map.selection().is_some(), Cmd::InsertAfter),
+                item(
+                    "插入(&I)",
+                    "Enter",
+                    map.selection().is_some(),
+                    Cmd::InsertAfter,
+                ),
             ],
             2 => vec![
-                check("顯示編號(&S)", "Shift+Alt+I", map.show_index, Cmd::ToggleIndex),
-                check("顯示子節點數(&C)", "Shift+Alt+N", map.show_child_count, Cmd::ToggleChildCount),
+                check(
+                    "顯示編號(&S)",
+                    "Shift+Alt+I",
+                    map.show_index,
+                    Cmd::ToggleIndex,
+                ),
+                check(
+                    "顯示子節點數(&C)",
+                    "Shift+Alt+N",
+                    map.show_child_count,
+                    Cmd::ToggleChildCount,
+                ),
                 Entry::Sep,
                 item("放大(&I)", "Ctrl++", map.zoom_percent < 500.0, Cmd::ZoomIn),
                 item("縮小(&O)", "Ctrl+-", map.zoom_percent > 20.0, Cmd::ZoomOut),
@@ -224,7 +281,7 @@ impl OpenMenu {
                 sub(
                     "匯出(&E)",
                     vec![
-                        item("樹狀文字(&T) (.txt)...", "", true, Cmd::ExportText),
+                        item("樹狀圖(&T) (.txt)...", "", true, Cmd::ExportText),
                         item("表格(&C) (.csv)...", "", true, Cmd::ExportCsv),
                         item("圖片(&I) (.png)...", "", true, Cmd::ExportImage),
                         item("網頁(&H) (.html)...", "", true, Cmd::ExportHtml),
@@ -232,7 +289,15 @@ impl OpenMenu {
                 ),
             ],
         };
-        let mut menu = OpenMenu { pos, entries, target: None, bar_index: Some(index), highlight: None, sub: None, keyboard };
+        let mut menu = OpenMenu {
+            pos,
+            entries,
+            target: None,
+            bar_index: Some(index),
+            highlight: None,
+            sub: None,
+            keyboard,
+        };
         if keyboard {
             menu.move_highlight(1);
         }
@@ -249,7 +314,10 @@ impl OpenMenu {
     /// 展開第 `i` 項的子選單；`keyboard` 為 true 時反白子選單第一個可用項目。
     fn open_sub(&mut self, i: usize, keyboard: bool) {
         self.highlight = Some(i);
-        self.sub = Some(OpenSub { parent: i, highlight: None });
+        self.sub = Some(OpenSub {
+            parent: i,
+            highlight: None,
+        });
         if keyboard {
             let first = self.sub_entries().and_then(|e| next_enabled(e, None, 1));
             if let Some(s) = self.sub.as_mut() {
@@ -298,13 +366,17 @@ impl OpenMenu {
     pub fn activate(&mut self) -> Option<Cmd> {
         if let Some(s) = &self.sub {
             return match self.sub_entries()?.get(s.highlight?)? {
-                Entry::Item { enabled: true, cmd, .. } => Some(*cmd),
+                Entry::Item {
+                    enabled: true, cmd, ..
+                } => Some(*cmd),
                 _ => None,
             };
         }
         let i = self.highlight?;
         match &self.entries[i] {
-            Entry::Item { enabled: true, cmd, .. } => Some(*cmd),
+            Entry::Item {
+                enabled: true, cmd, ..
+            } => Some(*cmd),
             Entry::Sub { .. } => {
                 self.open_sub(i, true);
                 None
@@ -316,9 +388,14 @@ impl OpenMenu {
     /// 便捷鍵字母：符合的子選單就展開，符合的項目就回傳指令；`None` 表示沒有符合的項目。
     pub fn mnemonic(&mut self, key: &str) -> Option<Option<Cmd>> {
         let mut chars = key.chars();
-        let c = chars.next().filter(|_| chars.next().is_none())?.to_ascii_lowercase();
+        let c = chars
+            .next()
+            .filter(|_| chars.next().is_none())?
+            .to_ascii_lowercase();
         let level: &[Entry] = self.sub_entries().unwrap_or(&self.entries);
-        let i = level.iter().position(|e| e.enabled() && e.mnemonic() == Some(c))?;
+        let i = level
+            .iter()
+            .position(|e| e.enabled() && e.mnemonic() == Some(c))?;
         if let Some(s) = self.sub.as_mut() {
             s.highlight = Some(i);
         } else {
@@ -328,7 +405,13 @@ impl OpenMenu {
     }
 
     /// 右鍵選單；`target` 是點到的節點，點在空白處時是選取節點。
-    pub fn context(view: &MapView, target: Option<NodeId>, on_empty: bool, pos: Point<Pixels>, cx: &App) -> Self {
+    pub fn context(
+        view: &MapView,
+        target: Option<NodeId>,
+        on_empty: bool,
+        pos: Point<Pixels>,
+        cx: &App,
+    ) -> Self {
         let map = &view.map;
         let tree = map.doc.tree();
         let mut entries = vec![
@@ -354,16 +437,35 @@ impl OpenMenu {
                 item("插入之後", "Ctrl+I", drawn, Cmd::InsertAfter),
                 item("插入子項", "Tab", drawn, Cmd::InsertChild),
                 item("重新命名", "F2", drawn, Cmd::Rename),
-                item(if has_doc { "開啟文件" } else { "建立文件" }, "Ctrl+Enter", true, Cmd::OpenDoc),
+                item(
+                    if has_doc {
+                        "開啟文件"
+                    } else {
+                        "建立文件"
+                    },
+                    "Ctrl+Enter",
+                    true,
+                    Cmd::OpenDoc,
+                ),
                 item("刪除文件", "Ctrl+Del", has_doc, Cmd::DeleteDoc),
                 item("群組", "Ctrl+G", drawn, Cmd::Group),
                 Entry::Sep,
                 item("複製", "Ctrl+C", true, Cmd::Copy),
                 item("複製(路徑)", "Ctrl+Shift+C", true, Cmd::CopyPath),
                 item("剪下", "Ctrl+X", true, Cmd::Cut),
-                item("貼上之前", "Ctrl+Shift+V", sib_ok, Cmd::Paste(PasteMode::Before)),
+                item(
+                    "貼上之前",
+                    "Ctrl+Shift+V",
+                    sib_ok,
+                    Cmd::Paste(PasteMode::Before),
+                ),
                 item("貼上之後", "Ctrl+V", sib_ok, Cmd::Paste(PasteMode::After)),
-                item("貼上作為子節點", "Ctrl+Alt+V", child_ok, Cmd::Paste(PasteMode::Child)),
+                item(
+                    "貼上作為子節點",
+                    "Ctrl+Alt+V",
+                    child_ok,
+                    Cmd::Paste(PasteMode::Child),
+                ),
                 Entry::Sep,
                 item("刪除", "Del", true, Cmd::Delete),
                 Entry::Sep,
@@ -374,13 +476,26 @@ impl OpenMenu {
         entries.extend([
             Entry::Sep,
             check("顯示編號", "Shift+Alt+I", map.show_index, Cmd::ToggleIndex),
-            check("顯示子節點數", "Shift+Alt+N", map.show_child_count, Cmd::ToggleChildCount),
+            check(
+                "顯示子節點數",
+                "Shift+Alt+N",
+                map.show_child_count,
+                Cmd::ToggleChildCount,
+            ),
             item("符合視窗", "Ctrl+Alt+0", true, Cmd::ZoomFit),
             item("重設縮放", "Ctrl+0", true, Cmd::ZoomReset),
             item("放大", "Ctrl++", map.zoom_percent < 500.0, Cmd::ZoomIn),
             item("縮小", "Ctrl+-", map.zoom_percent > 20.0, Cmd::ZoomOut),
         ]);
-        OpenMenu { pos, entries, target, bar_index: None, highlight: None, sub: None, keyboard: false }
+        OpenMenu {
+            pos,
+            entries,
+            target,
+            bar_index: None,
+            highlight: None,
+            sub: None,
+            keyboard: false,
+        }
     }
 }
 
@@ -456,14 +571,30 @@ fn render_rows(
         None => m.highlight,
     };
     let open_sub = m.sub.as_ref().map(|s| s.parent);
-    let id_base = if parent.is_some() { "submenu-item" } else { "menu-item" };
+    let id_base = if parent.is_some() {
+        "submenu-item"
+    } else {
+        "menu-item"
+    };
     entries
         .iter()
         .enumerate()
         .map(|(i, e)| {
             let (label, shortcut, enabled, checked, cmd, is_sub) = match e {
-                Entry::Sep => return div().my(px(3.)).h(px(1.)).bg(rgb(0xdddddd)).into_any_element(),
-                Entry::Item { label, shortcut, enabled, checked, cmd } => (label, *shortcut, *enabled, *checked, Some(*cmd), false),
+                Entry::Sep => {
+                    return div()
+                        .my(px(3.))
+                        .h(px(1.))
+                        .bg(rgb(0xdddddd))
+                        .into_any_element();
+                }
+                Entry::Item {
+                    label,
+                    shortcut,
+                    enabled,
+                    checked,
+                    cmd,
+                } => (label, *shortcut, *enabled, *checked, Some(*cmd), false),
                 Entry::Sub { label, .. } => (label, "▶", true, None, None, true),
             };
             let row = div()
@@ -477,7 +608,9 @@ fn render_rows(
                 .gap(px(6.))
                 .when(highlight == Some(i), |d| d.bg(rgb(0xcce4f7)))
                 .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
-                    let Some(open) = this.menu.as_mut() else { return };
+                    let Some(open) = this.menu.as_mut() else {
+                        return;
+                    };
                     let h = enabled.then_some(i);
                     match parent {
                         Some(p) => {
@@ -502,9 +635,22 @@ fn render_rows(
                         }
                     }
                 }))
-                .text_color(if enabled { black() } else { rgb(0xa0a0a0).into() })
-                .child(div().w(px(14.)).child(if checked == Some(true) { "✓" } else { "" }))
-                .child(div().flex_1().whitespace_nowrap().child(label_text(label, cues)))
+                .text_color(if enabled {
+                    black()
+                } else {
+                    rgb(0xa0a0a0).into()
+                })
+                .child(
+                    div()
+                        .w(px(14.))
+                        .child(if checked == Some(true) { "✓" } else { "" }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .whitespace_nowrap()
+                        .child(label_text(label, cues)),
+                )
                 .child(div().pl(px(24.)).text_color(rgb(0x707070)).child(shortcut))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_up(
@@ -519,15 +665,22 @@ fn render_rows(
                             }
                             return;
                         }
-                        let Some(cmd) = cmd.filter(|_| enabled) else { return };
+                        let Some(cmd) = cmd.filter(|_| enabled) else {
+                            return;
+                        };
                         this.menu = None;
                         // 等選單關閉後才執行（§8.7）。
-                        cx.defer_in(window, move |this, window, cx| this.run(cmd, target, window, cx));
+                        cx.defer_in(window, move |this, window, cx| {
+                            this.run(cmd, target, window, cx)
+                        });
                         cx.notify();
                     }),
                 );
             match e {
-                Entry::Sub { entries: sub_entries, .. } if parent.is_none() && open_sub == Some(i) => {
+                Entry::Sub {
+                    entries: sub_entries,
+                    ..
+                } if parent.is_none() && open_sub == Some(i) => {
                     let rows = render_rows(m, sub_entries, Some(i), cues, cx);
                     row.child(
                         div()
@@ -579,7 +732,12 @@ pub fn render_open(m: &OpenMenu, view: &MapView, cx: &mut Context<MapView>) -> i
                 cx.notify();
             }),
         )
-        .child(anchored().position(pos).snap_to_window().child(menu_panel(rows)))
+        .child(
+            anchored()
+                .position(pos)
+                .snap_to_window()
+                .child(menu_panel(rows)),
+        )
 }
 
 #[cfg(test)]
@@ -588,7 +746,10 @@ mod tests {
 
     #[test]
     fn parse_label_finds_mnemonic() {
-        assert_eq!(parse_label("開新檔案(&N)"), ("開新檔案(N)".to_string(), Some(("開新檔案(".len(), 'n'))));
+        assert_eq!(
+            parse_label("開新檔案(&N)"),
+            ("開新檔案(N)".to_string(), Some(("開新檔案(".len(), 'n')))
+        );
         assert_eq!(parse_label("複製(路徑)"), ("複製(路徑)".to_string(), None));
         assert_eq!(parse_label("A && B"), ("A & B".to_string(), None));
     }

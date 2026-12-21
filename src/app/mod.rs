@@ -2,17 +2,19 @@
 
 mod files;
 mod html_export;
-mod ime;
 mod image;
-mod minimap;
+mod ime;
 mod menu;
+mod minimap;
 mod paint;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use gpui_kit::base::input::{EditorScrollbarContext, InputEditorStyle, InputEvent, Textarea, TextareaState};
+use gpui_kit::base::input::{
+    EditorScrollbarContext, InputEditorStyle, InputEvent, Textarea, TextareaState,
+};
 use gpui_kit::*;
 
 use crate::document::{Document, TreeEdited};
@@ -43,7 +45,10 @@ const EDIT_WIDTH_SLACK: f32 = 4.0;
 const STATUS_BAR_H: f32 = 24.0;
 
 pub fn run() {
-    let start = std::env::args().nth(1).map(PathBuf::from).filter(|p| p.is_file());
+    let start = std::env::args()
+        .nth(1)
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
         cx.bind_keys([
@@ -59,12 +64,21 @@ pub fn run() {
             KeyBinding::new("shift-tab", ShiftTabKey, Some(EDIT_INPUT)),
         ]);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(800.), px(600.)), cx))),
-            titlebar: Some(TitlebarOptions { title: Some("未命名 - MindMap".into()), ..Default::default() }),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(800.), px(600.)),
+                cx,
+            ))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("未命名 - MindMap".into()),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let start = start.clone();
-        let opened = gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| MapView::new(start, window, cx)));
+        let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| MapView::new(start, window, cx))
+        });
         if opened.is_err() {
             cx.quit();
         }
@@ -75,9 +89,17 @@ pub fn run() {
 #[derive(Clone, Debug)]
 enum EditKind {
     Rename(NodeId),
-    Insert { parent: NodeId, position: usize },
-    CreateChild { parent: NodeId },
-    Group { group: NodeId, prev_marks: Vec<NodeId> },
+    Insert {
+        parent: NodeId,
+        position: usize,
+    },
+    CreateChild {
+        parent: NodeId,
+    },
+    Group {
+        group: NodeId,
+        prev_marks: Vec<NodeId>,
+    },
 }
 
 struct EditSession {
@@ -103,11 +125,28 @@ struct DragState {
 enum Gesture {
     None,
     /// 左鍵按下，還沒超過拖曳門檻。
-    Press { pos: Point<Pixels>, node: Option<NodeId>, ctrl: bool, icon: Option<Icon>, clicks: usize },
+    Press {
+        pos: Point<Pixels>,
+        node: Option<NodeId>,
+        ctrl: bool,
+        icon: Option<Icon>,
+        clicks: usize,
+    },
     Drag(DragState),
-    Marquee { start: (f32, f32), current: (f32, f32), base: Vec<NodeId> },
-    Pan { start_mouse: Point<Pixels>, start_origin: (f32, f32), right: bool },
-    RightPress { pos: Point<Pixels>, zoomed: bool },
+    Marquee {
+        start: (f32, f32),
+        current: (f32, f32),
+        base: Vec<NodeId>,
+    },
+    Pan {
+        start_mouse: Point<Pixels>,
+        start_origin: (f32, f32),
+        right: bool,
+    },
+    RightPress {
+        pos: Point<Pixels>,
+        zoomed: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -170,7 +209,9 @@ impl MapView {
         };
         let entity = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            entity.update(cx, |this, cx| this.request_close(window, cx)).unwrap_or(true)
+            entity
+                .update(cx, |this, cx| this.request_close(window, cx))
+                .unwrap_or(true)
         });
         cx.observe_window_activation(window, |this, window, cx| {
             this.alt = menu::AltState::Idle;
@@ -194,12 +235,25 @@ impl MapView {
 
     /// 100% 縮放下的字寬，和畫面繪製用同一個字型。
     fn text_width(window: &Window, s: &str) -> f32 {
-        let run = TextRun { len: s.len(), font: font(FONT_FAMILY), color: black(), background_color: None, underline: None, strikethrough: None };
-        f32::from(window.text_system().shape_line(SharedString::from(s.to_string()), px(FONT_PX), &[run], None).width)
+        let run = TextRun {
+            len: s.len(),
+            font: font(FONT_FAMILY),
+            color: black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        f32::from(
+            window
+                .text_system()
+                .shape_line(SharedString::from(s.to_string()), px(FONT_PX), &[run], None)
+                .width,
+        )
     }
 
     fn relayout(&mut self, window: &mut Window) {
-        self.map.relayout(&mut |s: &str| Self::text_width(window, s), self.line_height);
+        self.map
+            .relayout(&mut |s: &str| Self::text_width(window, s), self.line_height);
         self.needs_layout = false;
         // 編輯對象不再畫在圖上時中止編輯。
         if let Some(s) = &self.edit
@@ -217,14 +271,21 @@ impl MapView {
     }
 
     fn view_size(&self) -> (f32, f32) {
-        (f32::from(self.viewport.size.width), f32::from(self.viewport.size.height))
+        (
+            f32::from(self.viewport.size.width),
+            f32::from(self.viewport.size.height),
+        )
     }
 
     /// 垂直置中位移（可視區比圖高時）。
     fn center_offset(&self) -> f32 {
         let (_, vh) = self.view_size();
         let gh = self.map.layout.height;
-        if vh > gh { ((vh - gh) / 2.0).floor() } else { 0.0 }
+        if vh > gh {
+            ((vh - gh) / 2.0).floor()
+        } else {
+            0.0
+        }
     }
 
     /// 圖面原點在視窗座標中的位置。
@@ -246,7 +307,11 @@ impl MapView {
         let (vw, vh) = self.view_size();
         let (gw, gh) = (self.map.layout.width, self.map.layout.height);
         let clamp = |pos: f32, g: f32, view: f32| {
-            if g <= view { pos.clamp(0.0, view - g) } else { pos.clamp(view - g - PAN_OVERSCROLL, PAN_OVERSCROLL) }
+            if g <= view {
+                pos.clamp(0.0, view - g)
+            } else {
+                pos.clamp(view - g - PAN_OVERSCROLL, PAN_OVERSCROLL)
+            }
         };
         let center = self.center_offset();
         self.origin = (clamp(x, gw, vw), clamp(y + center, gh, vh) - center);
@@ -281,7 +346,12 @@ impl MapView {
 
     fn ensure_selection_visible(&mut self, window: &mut Window) {
         self.ensure_layout(window);
-        if let Some(r) = self.map.selection().and_then(|s| self.map.layout.box_of(s)).map(|b| b.rect) {
+        if let Some(r) = self
+            .map
+            .selection()
+            .and_then(|s| self.map.layout.box_of(s))
+            .map(|b| b.rect)
+        {
             self.ensure_visible_rect(r);
         }
     }
@@ -304,7 +374,12 @@ impl MapView {
         } else {
             "（無）".to_string()
         };
-        format!("節點：{}    層數：{}    選取：{}", tree.node_count(), tree.height(), sel)
+        format!(
+            "節點：{}    層數：{}    選取：{}",
+            tree.node_count(),
+            tree.height(),
+            sel
+        )
     }
 
     fn refresh_docs(&mut self) {
@@ -342,7 +417,9 @@ impl MapView {
         let layout = &self.map.layout;
         match kind {
             EditKind::Rename(n) | EditKind::Group { group: n, .. } => layout.box_of(*n),
-            EditKind::Insert { .. } | EditKind::CreateChild { .. } => layout.boxes.iter().find(|b| b.kind == BoxKind::Placeholder),
+            EditKind::Insert { .. } | EditKind::CreateChild { .. } => {
+                layout.boxes.iter().find(|b| b.kind == BoxKind::Placeholder)
+            }
         }
     }
 
@@ -350,7 +427,14 @@ impl MapView {
         self.edit_box(kind).map(|b| b.rect)
     }
 
-    fn start_edit(&mut self, kind: EditKind, text: &str, select_all: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_edit(
+        &mut self,
+        kind: EditKind,
+        text: &str,
+        select_all: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.relayout(window);
         let Some(rect) = self.edit_rect(&kind) else {
             self.map.placeholder = None;
@@ -363,42 +447,64 @@ impl MapView {
             let mut state = TextareaState::new(window, cx).soft_wrap(true);
             state.set_editor_style(editor_style());
             // 編輯框的大小跟著文字長，不需要捲軸；捲軸出現時會蓋住文字、看起來像換行錯亂。
-            state.set_scrollbar_renderer(Some(Rc::new(|_: EditorScrollbarContext, _: &mut Window, _: &mut App| Empty.into_any_element())));
+            state.set_scrollbar_renderer(Some(Rc::new(
+                |_: EditorScrollbarContext, _: &mut Window, _: &mut App| Empty.into_any_element(),
+            )));
             state.set_value(text.to_string(), window, cx);
             if select_all {
                 state.select_all(window, cx);
             }
             state
         });
-        let sub = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| match event {
-            InputEvent::Change => {
-                let value = input.read(cx).value().to_string();
-                if value.contains(['\n', '\r']) {
-                    let fixed = value.replace("\r\n", " ").replace(['\r', '\n'], " ");
-                    input.update(cx, |s, cx| s.set_value(fixed, window, cx));
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let value = input.read(cx).value().to_string();
+                    if value.contains(['\n', '\r']) {
+                        let fixed = value.replace("\r\n", " ").replace(['\r', '\n'], " ");
+                        input.update(cx, |s, cx| s.set_value(fixed, window, cx));
+                    }
+                    cx.notify();
                 }
-                cx.notify();
-            }
-            InputEvent::Blur => {
-                if this.edit.as_ref().is_some_and(|s| !s.warning_open && s.input == *input) {
-                    let input = input.clone();
-                    cx.defer_in(window, move |this, window, cx| {
-                        if this.edit.as_ref().is_some_and(|s| s.input == input) {
-                            this.commit_edit(false, window, cx);
-                        }
-                    });
+                InputEvent::Blur => {
+                    if this
+                        .edit
+                        .as_ref()
+                        .is_some_and(|s| !s.warning_open && s.input == *input)
+                    {
+                        let input = input.clone();
+                        cx.defer_in(window, move |this, window, cx| {
+                            if this.edit.as_ref().is_some_and(|s| s.input == input) {
+                                this.commit_edit(false, window, cx);
+                            }
+                        });
+                    }
                 }
-            }
-            _ => {}
-        });
+                _ => {}
+            },
+        );
         input.update(cx, |s, cx| s.focus(window, cx));
-        self.edit = Some(EditSession { kind, input, warning_open: false, _subs: vec![sub] });
+        self.edit = Some(EditSession {
+            kind,
+            input,
+            warning_open: false,
+            _subs: vec![sub],
+        });
         cx.notify();
     }
 
     /// 套用並關閉編輯框。`interactive` 為按 Enter；回傳 false 表示編輯框仍開著（名稱含 `|`）。
-    fn commit_edit(&mut self, interactive: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(session) = self.edit.take() else { return true };
+    fn commit_edit(
+        &mut self,
+        interactive: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session) = self.edit.take() else {
+            return true;
+        };
         let text = normalize_name(session.input.read(cx).value().as_ref());
         if text.contains('|') && interactive {
             let title = match session.kind {
@@ -408,16 +514,25 @@ impl MapView {
                 EditKind::Group { .. } => "群組",
             };
             let input = session.input.clone();
-            self.edit = Some(EditSession { warning_open: true, ..session });
-            self.alert(title, "節點名稱不可含有 '|' 字元。", window, cx, move |this, window, cx| {
-                if let Some(s) = this.edit.as_mut().filter(|s| s.input == input) {
-                    s.warning_open = false;
-                    input.update(cx, |st, cx| {
-                        st.focus(window, cx);
-                        st.select_all(window, cx);
-                    });
-                }
+            self.edit = Some(EditSession {
+                warning_open: true,
+                ..session
             });
+            self.alert(
+                title,
+                "節點名稱不可含有 '|' 字元。",
+                window,
+                cx,
+                move |this, window, cx| {
+                    if let Some(s) = this.edit.as_mut().filter(|s| s.input == input) {
+                        s.warning_open = false;
+                        input.update(cx, |st, cx| {
+                            st.focus(window, cx);
+                            st.select_all(window, cx);
+                        });
+                    }
+                },
+            );
             return false;
         }
         let valid = !text.is_empty() && !text.contains('|');
@@ -436,7 +551,11 @@ impl MapView {
             if !keep && let Some(e) = self.map.doc.cancel_group() {
                 self.map.on_tree_edited(&e);
                 let tree = self.map.doc.tree();
-                let restored: Vec<NodeId> = prev_marks.iter().copied().filter(|&n| tree.contains(n)).collect();
+                let restored: Vec<NodeId> = prev_marks
+                    .iter()
+                    .copied()
+                    .filter(|&n| tree.contains(n))
+                    .collect();
                 self.map.set_marks(restored);
             }
         }
@@ -452,14 +571,19 @@ impl MapView {
     }
 
     fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.edit.take() else { return };
+        let Some(session) = self.edit.take() else {
+            return;
+        };
         self.map.placeholder = None;
         if let EditKind::Group { prev_marks, .. } = session.kind
             && let Some(e) = self.map.doc.cancel_group()
         {
             self.map.on_tree_edited(&e);
             let tree = self.map.doc.tree();
-            let restored: Vec<NodeId> = prev_marks.into_iter().filter(|&n| tree.contains(n)).collect();
+            let restored: Vec<NodeId> = prev_marks
+                .into_iter()
+                .filter(|&n| tree.contains(n))
+                .collect();
             self.map.set_marks(restored);
             self.update_title(window);
         }
@@ -478,7 +602,15 @@ impl MapView {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        self.ask(PromptLevel::Warning, title, message, &["確定"], window, cx, move |this, _, w, cx| then(this, w, cx));
+        self.ask(
+            PromptLevel::Warning,
+            title,
+            message,
+            &["確定"],
+            window,
+            cx,
+            move |this, _, w, cx| then(this, w, cx),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -518,7 +650,9 @@ impl MapView {
 
     /// 對象（右鍵選單的 target 或選取節點）。
     fn subject(&self, target: Option<NodeId>) -> Option<NodeId> {
-        target.or(self.map.selection()).filter(|&n| self.map.doc.tree().contains(n))
+        target
+            .or(self.map.selection())
+            .filter(|&n| self.map.doc.tree().contains(n))
     }
 
     /// 動作的對象：target 在多選裡就是頂層多選，否則只有 target；沒有 target 時用 EditTargets。
@@ -530,7 +664,13 @@ impl MapView {
         }
     }
 
-    pub fn run(&mut self, cmd: Cmd, target: Option<NodeId>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn run(
+        &mut self,
+        cmd: Cmd,
+        target: Option<NodeId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.menu = None;
         // 公開指令前先以非互動模式套用編輯。
         if !matches!(cmd, Cmd::ToggleMark) {
@@ -552,7 +692,11 @@ impl MapView {
             Cmd::ExportHtml => self.export_html(window, cx),
             Cmd::SaveImage => self.export_image(false, window, cx),
             Cmd::Undo | Cmd::Redo => {
-                let e = if cmd == Cmd::Undo { self.map.doc.undo() } else { self.map.doc.redo() };
+                let e = if cmd == Cmd::Undo {
+                    self.map.doc.undo()
+                } else {
+                    self.map.doc.redo()
+                };
                 if e.is_none() {
                     self.map.select(self.map.selection());
                 }
@@ -572,7 +716,9 @@ impl MapView {
                 cx.notify();
             }
             Cmd::InsertAfter | Cmd::InsertBefore => {
-                let Some(r) = self.subject(target) else { return };
+                let Some(r) = self.subject(target) else {
+                    return;
+                };
                 if !self.map.is_drawn(r) {
                     return;
                 }
@@ -584,7 +730,9 @@ impl MapView {
                 self.start_edit(EditKind::Insert { parent, position }, "", false, window, cx);
             }
             Cmd::InsertChild => {
-                let Some(r) = self.subject(target) else { return };
+                let Some(r) = self.subject(target) else {
+                    return;
+                };
                 if !self.map.is_drawn(r) {
                     return;
                 }
@@ -593,7 +741,16 @@ impl MapView {
                     self.map.set_expanded(r, true);
                     self.map.select(Some(last));
                     self.map.placeholder = Some((r, kids.len()));
-                    self.start_edit(EditKind::Insert { parent: r, position: kids.len() }, "", false, window, cx);
+                    self.start_edit(
+                        EditKind::Insert {
+                            parent: r,
+                            position: kids.len(),
+                        },
+                        "",
+                        false,
+                        window,
+                        cx,
+                    );
                 } else {
                     self.map.select(Some(r));
                     self.map.placeholder = Some((r, 0));
@@ -601,7 +758,9 @@ impl MapView {
                 }
             }
             Cmd::Rename => {
-                let Some(r) = self.subject(target) else { return };
+                let Some(r) = self.subject(target) else {
+                    return;
+                };
                 if self.map.is_drawn(r) {
                     let name = self.map.doc.tree().name(r).to_string();
                     self.start_edit(EditKind::Rename(r), &name, true, window, cx);
@@ -616,7 +775,13 @@ impl MapView {
                     self.map.set_expanded(group, true);
                     self.map.clear_marks();
                     self.update_title(window);
-                    self.start_edit(EditKind::Group { group, prev_marks }, "New Group", true, window, cx);
+                    self.start_edit(
+                        EditKind::Group { group, prev_marks },
+                        "New Group",
+                        true,
+                        window,
+                        cx,
+                    );
                 }
             }
             Cmd::OpenDoc => {
@@ -650,7 +815,11 @@ impl MapView {
                 cx.notify();
             }
             Cmd::ZoomIn | Cmd::ZoomOut => {
-                let z = if cmd == Cmd::ZoomIn { self.map.zoom_in_value() } else { self.map.zoom_out_value() };
+                let z = if cmd == Cmd::ZoomIn {
+                    self.map.zoom_in_value()
+                } else {
+                    self.map.zoom_out_value()
+                };
                 let c = self.viewport.center();
                 self.zoom_to(z, c, window);
                 cx.notify();
@@ -714,11 +883,20 @@ impl MapView {
         let native_text = native::write_subtrees(&snaps, dir.as_deref());
         let plain_tree = crate::tree::Tree::from_subtrees(&snaps);
         let text = csv::write(&plain_tree).unwrap_or_else(|_| tree_text::write(&plain_tree));
-        cx.write_to_clipboard(ClipboardItem::new_string_with_metadata(text.clone(), native_text.clone()));
-        self.last_clip = Some(LastClip { text: text.clone(), native: native_text });
+        cx.write_to_clipboard(ClipboardItem::new_string_with_metadata(
+            text.clone(),
+            native_text.clone(),
+        ));
+        self.last_clip = Some(LastClip {
+            text: text.clone(),
+            native: native_text,
+        });
         self.map.cut = None;
         if cut {
-            self.map.cut = Some(PendingCut { nodes: tops, clip_text: text });
+            self.map.cut = Some(PendingCut {
+                nodes: tops,
+                clip_text: text,
+            });
             self.map.clear_marks();
         }
         cx.notify();
@@ -750,7 +928,10 @@ impl MapView {
         let item = cx.read_from_clipboard()?;
         let native_text = item.metadata().cloned().or_else(|| {
             let text = item.text()?;
-            self.last_clip.as_ref().filter(|c| c.text == text).map(|c| c.native.clone())
+            self.last_clip
+                .as_ref()
+                .filter(|c| c.text == text)
+                .map(|c| c.native.clone())
         })?;
         let parsed = native::parse(&native_text, false).ok()?;
         (!parsed.roots.is_empty()).then_some((parsed.roots, parsed.docs_dir))
@@ -770,7 +951,13 @@ impl MapView {
         self.clipboard_nodes(cx).is_some()
     }
 
-    fn paste(&mut self, mode: PasteMode, target: Option<NodeId>, window: &mut Window, cx: &mut Context<Self>) {
+    fn paste(
+        &mut self,
+        mode: PasteMode,
+        target: Option<NodeId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.check_cut(cx);
         let dest = match target {
             Some(t) => {
@@ -779,20 +966,36 @@ impl MapView {
                     PasteMode::Child => (!tree.has_children(t)).then_some((t, 0)),
                     _ => {
                         let n = tree.sibling_number(t);
-                        tree.parent(t).map(|p| (p, if mode == PasteMode::After { n } else { n - 1 }))
+                        tree.parent(t)
+                            .map(|p| (p, if mode == PasteMode::After { n } else { n - 1 }))
                     }
                 }
             }
             None => self.map.paste_target(mode),
         };
-        let Some((parent, position)) = dest else { return };
+        let Some((parent, position)) = dest else {
+            return;
+        };
         if self.map.cut.is_some() {
             if self.map.in_cut_subtree(parent) {
                 return;
             }
-            let nodes = self.map.cut.as_ref().map(|c| c.nodes.clone()).unwrap_or_default();
-            let noop = self.map.doc.move_target(&nodes, parent, position).is_some_and(|(_, _, n)| n);
-            let e = if noop { None } else { self.map.doc.move_nodes(&nodes, parent, position, None) };
+            let nodes = self
+                .map
+                .cut
+                .as_ref()
+                .map(|c| c.nodes.clone())
+                .unwrap_or_default();
+            let noop = self
+                .map
+                .doc
+                .move_target(&nodes, parent, position)
+                .is_some_and(|(_, _, n)| n);
+            let e = if noop {
+                None
+            } else {
+                self.map.doc.move_nodes(&nodes, parent, position, None)
+            };
             if noop || e.is_some() {
                 self.map.cut = None;
                 cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
@@ -801,7 +1004,9 @@ impl MapView {
             self.after_edit(e, window, cx);
             return;
         }
-        let Some((roots, src_dir)) = self.clipboard_nodes(cx) else { return };
+        let Some((roots, src_dir)) = self.clipboard_nodes(cx) else {
+            return;
+        };
         if let Some((e, map)) = self.map.doc.paste(parent, position, &roots, None) {
             self.after_edit(Some(e), window, cx);
             self.copy_docs(src_dir.map(PathBuf::from), &map, window, cx);
@@ -809,7 +1014,13 @@ impl MapView {
     }
 
     /// 貼上與拖曳複製共用的文件複製流程（§10.9）。
-    fn copy_docs(&mut self, src: Option<PathBuf>, map: &[(crate::tree::Uid, crate::tree::Uid)], window: &mut Window, cx: &mut Context<Self>) {
+    fn copy_docs(
+        &mut self,
+        src: Option<PathBuf>,
+        map: &[(crate::tree::Uid, crate::tree::Uid)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let report = docs::copy_for_paste(src.as_deref(), self.docs_dir().as_deref(), map);
         if !report.copied.is_empty() {
             self.map.docs.extend(report.copied.iter().copied());
@@ -828,24 +1039,40 @@ impl MapView {
         }
         let tree = self.map.doc.tree();
         let mut message = if nodes.len() == 1 {
-            format!("是否要刪除「{}」？\n\n路徑：\n  {}", tree.name(nodes[0]), tree.path_names(nodes[0]).join(" > "))
+            format!(
+                "是否要刪除「{}」？\n\n路徑：\n  {}",
+                tree.name(nodes[0]),
+                tree.path_names(nodes[0]).join(" > ")
+            )
         } else {
             format!("是否要刪除已選取的 {} 個節點？", nodes.len())
         };
         if nodes.iter().any(|&n| tree.has_children(n)) {
             message.push_str("\n底下的子節點也會一起刪除。");
         }
-        self.ask(PromptLevel::Warning, "刪除", &message, &["是", "否"], window, cx, move |this, answer, window, cx| {
-            if answer != 0 {
-                return;
-            }
-            let alive: Vec<NodeId> = nodes.iter().copied().filter(|&n| this.map.doc.tree().contains(n)).collect();
-            if alive.is_empty() {
-                return;
-            }
-            let e = this.map.doc.delete(&alive);
-            this.after_edit(e, window, cx);
-        });
+        self.ask(
+            PromptLevel::Warning,
+            "刪除",
+            &message,
+            &["是", "否"],
+            window,
+            cx,
+            move |this, answer, window, cx| {
+                if answer != 0 {
+                    return;
+                }
+                let alive: Vec<NodeId> = nodes
+                    .iter()
+                    .copied()
+                    .filter(|&n| this.map.doc.tree().contains(n))
+                    .collect();
+                if alive.is_empty() {
+                    return;
+                }
+                let e = this.map.doc.delete(&alive);
+                this.after_edit(e, window, cx);
+            },
+        );
     }
 
     /// 開啟節點文件，沒有就先建立（§10.9）。
@@ -874,7 +1101,9 @@ impl MapView {
             return;
         }
         let Some(dir) = self.docs_dir() else { return };
-        let Some(uid) = self.map.doc.tree().uid(node) else { return };
+        let Some(uid) = self.map.doc.tree().uid(node) else {
+            return;
+        };
         let name = self.map.doc.tree().name(node).to_string();
         match docs::ensure_doc(&dir, uid, &name) {
             Ok(path) => {
@@ -891,22 +1120,35 @@ impl MapView {
     /// 刪除節點文件（§10.9）：確認後把文件檔移到資源回收筒，節點本身不動。
     fn delete_doc(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
         let tree = self.map.doc.tree();
-        let Some(uid) = tree.uid(node).filter(|u| self.map.docs.contains(u)) else { return };
+        let Some(uid) = tree.uid(node).filter(|u| self.map.docs.contains(u)) else {
+            return;
+        };
         let Some(dir) = self.docs_dir() else { return };
-        let message = format!("是否要刪除「{}」的文件？\n\n文件會移到資源回收筒。", tree.name(node));
-        self.ask(PromptLevel::Warning, "刪除文件", &message, &["是", "否"], window, cx, move |this, answer, window, cx| {
-            if answer != 0 {
-                return;
-            }
-            match docs::delete_doc(&dir, uid) {
-                Ok(()) => {
-                    this.map.docs.remove(&uid);
-                    this.relayout(window);
-                    cx.notify();
+        let message = format!(
+            "是否要刪除「{}」的文件？\n\n文件會移到資源回收筒。",
+            tree.name(node)
+        );
+        self.ask(
+            PromptLevel::Warning,
+            "刪除文件",
+            &message,
+            &["是", "否"],
+            window,
+            cx,
+            move |this, answer, window, cx| {
+                if answer != 0 {
+                    return;
                 }
-                Err(msg) => this.alert("刪除文件", &msg, window, cx, |_, _, _| {}),
-            }
-        });
+                match docs::delete_doc(&dir, uid) {
+                    Ok(()) => {
+                        this.map.docs.remove(&uid);
+                        this.relayout(window);
+                        cx.notify();
+                    }
+                    Err(msg) => this.alert("刪除文件", &msg, window, cx, |_, _, _| {}),
+                }
+            },
+        );
     }
 
     // ---- 滑鼠（§8.1）----
@@ -920,7 +1162,10 @@ impl MapView {
         if let Some(n) = l.hit_doc_icon(x, y) {
             return (Some(n), Some(Icon::Doc(n)));
         }
-        let node = l.hit_box(x, y).filter(|b| b.kind == BoxKind::Normal).and_then(|b| b.node);
+        let node = l
+            .hit_box(x, y)
+            .filter(|b| b.kind == BoxKind::Normal)
+            .and_then(|b| b.node);
         (node, None)
     }
 
@@ -931,7 +1176,11 @@ impl MapView {
         match e.button {
             MouseButton::Left => {
                 if e.modifiers.shift && !editing {
-                    self.gesture = Gesture::Pan { start_mouse: e.position, start_origin: self.origin, right: false };
+                    self.gesture = Gesture::Pan {
+                        start_mouse: e.position,
+                        start_origin: self.origin,
+                        right: false,
+                    };
                     return;
                 }
                 if editing {
@@ -942,14 +1191,23 @@ impl MapView {
                 window.focus(&self.focus, cx);
                 self.check_cut(cx);
                 let (node, icon) = self.graph_hit(e.position);
-                self.gesture = Gesture::Press { pos: e.position, node, ctrl: e.modifiers.control, icon, clicks: e.click_count };
+                self.gesture = Gesture::Press {
+                    pos: e.position,
+                    node,
+                    ctrl: e.modifiers.control,
+                    icon,
+                    clicks: e.click_count,
+                };
             }
             MouseButton::Right => {
                 if editing {
                     self.commit_edit(false, window, cx);
                     return;
                 }
-                self.gesture = Gesture::RightPress { pos: e.position, zoomed: false };
+                self.gesture = Gesture::RightPress {
+                    pos: e.position,
+                    zoomed: false,
+                };
             }
             _ => {}
         }
@@ -958,12 +1216,25 @@ impl MapView {
 
     fn mouse_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let beyond = |a: Point<Pixels>, b: Point<Pixels>| {
-            f32::from((a.x - b.x).abs()) > DRAG_THRESHOLD || f32::from((a.y - b.y).abs()) > DRAG_THRESHOLD
+            f32::from((a.x - b.x).abs()) > DRAG_THRESHOLD
+                || f32::from((a.y - b.y).abs()) > DRAG_THRESHOLD
         };
         match std::mem::replace(&mut self.gesture, Gesture::None) {
-            Gesture::Press { pos, node, ctrl, icon, clicks } if e.pressed_button == Some(MouseButton::Left) => {
+            Gesture::Press {
+                pos,
+                node,
+                ctrl,
+                icon,
+                clicks,
+            } if e.pressed_button == Some(MouseButton::Left) => {
                 if !beyond(pos, e.position) || icon.is_some() {
-                    self.gesture = Gesture::Press { pos, node, ctrl, icon, clicks };
+                    self.gesture = Gesture::Press {
+                        pos,
+                        node,
+                        ctrl,
+                        icon,
+                        clicks,
+                    };
                     return;
                 }
                 self.first_click = None;
@@ -972,7 +1243,11 @@ impl MapView {
                         if !self.map.is_marked(n) {
                             self.map.clear_marks();
                         }
-                        let moving = if self.map.is_marked(n) { self.map.top_marks() } else { vec![n] };
+                        let moving = if self.map.is_marked(n) {
+                            self.map.top_marks()
+                        } else {
+                            vec![n]
+                        };
                         self.map.select(Some(n));
                         self.gesture = Gesture::Drag(DragState {
                             moving,
@@ -988,8 +1263,16 @@ impl MapView {
                     }
                     None => {
                         let start = self.to_graph(pos);
-                        let base = if ctrl { self.map.seed_marks() } else { Vec::new() };
-                        self.gesture = Gesture::Marquee { start, current: self.to_graph(e.position), base };
+                        let base = if ctrl {
+                            self.map.seed_marks()
+                        } else {
+                            Vec::new()
+                        };
+                        self.gesture = Gesture::Marquee {
+                            start,
+                            current: self.to_graph(e.position),
+                            base,
+                        };
                         self.update_marquee();
                     }
                 }
@@ -1003,19 +1286,38 @@ impl MapView {
             }
             Gesture::Marquee { start, base, .. } => {
                 self.autoscroll(e.position);
-                self.gesture = Gesture::Marquee { start, current: self.to_graph(e.position), base };
+                self.gesture = Gesture::Marquee {
+                    start,
+                    current: self.to_graph(e.position),
+                    base,
+                };
                 self.update_marquee();
                 cx.notify();
             }
-            Gesture::Pan { start_mouse, start_origin, right } => {
+            Gesture::Pan {
+                start_mouse,
+                start_origin,
+                right,
+            } => {
                 let d = e.position - start_mouse;
-                self.set_origin(start_origin.0 + f32::from(d.x), start_origin.1 + f32::from(d.y));
-                self.gesture = Gesture::Pan { start_mouse, start_origin, right };
+                self.set_origin(
+                    start_origin.0 + f32::from(d.x),
+                    start_origin.1 + f32::from(d.y),
+                );
+                self.gesture = Gesture::Pan {
+                    start_mouse,
+                    start_origin,
+                    right,
+                };
                 cx.notify();
             }
             Gesture::RightPress { pos, zoomed } => {
                 if e.pressed_button == Some(MouseButton::Right) && beyond(pos, e.position) {
-                    self.gesture = Gesture::Pan { start_mouse: pos, start_origin: self.origin, right: true };
+                    self.gesture = Gesture::Pan {
+                        start_mouse: pos,
+                        start_origin: self.origin,
+                        right: true,
+                    };
                 } else {
                     self.gesture = Gesture::RightPress { pos, zoomed };
                 }
@@ -1036,7 +1338,10 @@ impl MapView {
         let b = self.viewport;
         let (x, y) = (f32::from(p.x), f32::from(p.y));
         let (left, top) = (f32::from(b.origin.x), f32::from(b.origin.y));
-        let (right, bottom) = (left + f32::from(b.size.width), top + f32::from(b.size.height));
+        let (right, bottom) = (
+            left + f32::from(b.size.width),
+            top + f32::from(b.size.height),
+        );
         let (vw, vh) = self.view_size();
         let (gw, gh) = (self.map.layout.width, self.map.layout.height);
         let (mut ox, mut oy) = self.origin;
@@ -1054,8 +1359,20 @@ impl MapView {
     }
 
     fn update_marquee(&mut self) {
-        let Gesture::Marquee { start, current, base } = &self.gesture else { return };
-        let r = Rect::new(start.0.min(current.0), start.1.min(current.1), (start.0 - current.0).abs(), (start.1 - current.1).abs());
+        let Gesture::Marquee {
+            start,
+            current,
+            base,
+        } = &self.gesture
+        else {
+            return;
+        };
+        let r = Rect::new(
+            start.0.min(current.0),
+            start.1.min(current.1),
+            (start.0 - current.0).abs(),
+            (start.1 - current.1).abs(),
+        );
         let hits: Vec<NodeId> = self
             .map
             .layout
@@ -1070,7 +1387,9 @@ impl MapView {
 
     fn update_drag(&mut self, p: Point<Pixels>, copy: bool, window: &mut Window) {
         let (x, y) = self.to_graph(p);
-        let Gesture::Drag(d) = &self.gesture else { return };
+        let Gesture::Drag(d) = &self.gesture else {
+            return;
+        };
         let (moving, previous) = (d.moving.clone(), d.target);
         let found = self.map.drop_target(x, y, &moving, copy, previous);
         let (target, zones) = match found {
@@ -1115,13 +1434,31 @@ impl MapView {
     }
 
     /// 預覽排版，平移到目標節點和原圖重合。
-    fn preview_layout(&mut self, mp: &MovePreview, target: NodeId, window: &mut Window) -> Option<(Rc<Layout>, f32, f32)> {
+    fn preview_layout(
+        &mut self,
+        mp: &MovePreview,
+        target: NodeId,
+        window: &mut Window,
+    ) -> Option<(Rc<Layout>, f32, f32)> {
         let text_system = window.text_system().clone();
         let mut measure = |s: &str| -> f32 {
-            let run = TextRun { len: s.len(), font: font(FONT_FAMILY), color: black(), background_color: None, underline: None, strikethrough: None };
-            f32::from(text_system.shape_line(SharedString::from(s.to_string()), px(FONT_PX), &[run], None).width)
+            let run = TextRun {
+                len: s.len(),
+                font: font(FONT_FAMILY),
+                color: black(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            f32::from(
+                text_system
+                    .shape_line(SharedString::from(s.to_string()), px(FONT_PX), &[run], None)
+                    .width,
+            )
         };
-        let l = self.map.compute_layout(Some(mp), &mut measure, self.line_height);
+        let l = self
+            .map
+            .compute_layout(Some(mp), &mut measure, self.line_height);
         let after = l.box_of(target)?.rect;
         let before = self.map.layout.box_of(target)?.rect;
         Some((Rc::new(l), before.x - after.x, before.y - after.y))
@@ -1129,7 +1466,13 @@ impl MapView {
 
     fn mouse_up(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         match std::mem::replace(&mut self.gesture, Gesture::None) {
-            Gesture::Press { node, ctrl, icon, clicks, .. } if e.button == MouseButton::Left => {
+            Gesture::Press {
+                node,
+                ctrl,
+                icon,
+                clicks,
+                ..
+            } if e.button == MouseButton::Left => {
                 if std::mem::take(&mut self.skip_click) {
                     return;
                 }
@@ -1182,7 +1525,13 @@ impl MapView {
         }
     }
 
-    fn finish_drag(&mut self, d: DragState, copy: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_drag(
+        &mut self,
+        d: DragState,
+        copy: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(zone) = d.active else {
             self.relayout(window);
             cx.notify();
@@ -1192,13 +1541,20 @@ impl MapView {
             let tree = self.map.doc.tree();
             let snaps = tree.snapshots(&d.moving);
             let primary = tree.uid(d.held);
-            if let Some((e, map)) = self.map.doc.paste(zone.parent, zone.position, &snaps, primary) {
+            if let Some((e, map)) = self
+                .map
+                .doc
+                .paste(zone.parent, zone.position, &snaps, primary)
+            {
                 self.after_edit(Some(e), window, cx);
                 let dir = self.docs_dir();
                 self.copy_docs(dir, &map, window, cx);
             }
         } else {
-            let e = self.map.doc.move_nodes(&d.moving, zone.parent, zone.position, Some(d.held));
+            let e = self
+                .map
+                .doc
+                .move_nodes(&d.moving, zone.parent, zone.position, Some(d.held));
             self.after_edit(e, window, cx);
         }
         cx.notify();
@@ -1209,19 +1565,30 @@ impl MapView {
             ScrollDelta::Pixels(p) => f32::from(p.y),
             ScrollDelta::Lines(l) => l.y * WHEEL_NOTCH,
         };
-        let right_held = matches!(self.gesture, Gesture::RightPress { .. } | Gesture::Pan { right: true, .. });
+        let right_held = matches!(
+            self.gesture,
+            Gesture::RightPress { .. } | Gesture::Pan { right: true, .. }
+        );
         if e.modifiers.control || right_held {
             self.commit_edit(false, window, cx);
             self.wheel_accum += dy;
             while self.wheel_accum.abs() >= WHEEL_NOTCH {
                 let up = self.wheel_accum > 0.0;
                 self.wheel_accum -= WHEEL_NOTCH.copysign(self.wheel_accum);
-                let z = if up { self.map.zoom_in_value() } else { self.map.zoom_out_value() };
+                let z = if up {
+                    self.map.zoom_in_value()
+                } else {
+                    self.map.zoom_out_value()
+                };
                 self.zoom_to(z, e.position, window);
             }
             match &mut self.gesture {
                 Gesture::RightPress { zoomed, .. } => *zoomed = true,
-                Gesture::Pan { start_mouse, start_origin, .. } => {
+                Gesture::Pan {
+                    start_mouse,
+                    start_origin,
+                    ..
+                } => {
                     *start_mouse = e.position;
                     *start_origin = self.origin;
                 }
@@ -1235,7 +1602,11 @@ impl MapView {
             ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
             ScrollDelta::Lines(l) => (l.x * 40.0, l.y * 40.0),
         };
-        let (dx, dy) = if e.modifiers.shift { (dy, 0.0) } else { (dx, dy) };
+        let (dx, dy) = if e.modifiers.shift {
+            (dy, 0.0)
+        } else {
+            (dx, dy)
+        };
         let (vw, vh) = self.view_size();
         let (gw, gh) = (self.map.layout.width, self.map.layout.height);
         let (ox, oy) = self.origin;
@@ -1255,7 +1626,13 @@ impl MapView {
         let (x, y) = self.to_graph(pos);
         let on_box = self.map.layout.hit_box(x, y).is_some() || icon.is_some();
         self.check_cut(cx);
-        self.menu = Some(menu::OpenMenu::context(self, node.or(self.map.selection()), !on_box, pos, cx));
+        self.menu = Some(menu::OpenMenu::context(
+            self,
+            node.or(self.map.selection()),
+            !on_box,
+            pos,
+            cx,
+        ));
         cx.notify();
     }
 
@@ -1315,7 +1692,11 @@ impl MapView {
                 "left" | "right" => {
                     if let Some(b) = open.bar_index {
                         let n = menu::BAR_COUNT;
-                        let next = if key == "left" { (b + n - 1) % n } else { (b + 1) % n };
+                        let next = if key == "left" {
+                            (b + n - 1) % n
+                        } else {
+                            (b + 1) % n
+                        };
                         self.menu = Some(menu::OpenMenu::bar(self, next, true, cx));
                     }
                 }
@@ -1327,7 +1708,9 @@ impl MapView {
                 && let Some(open) = self.menu.take()
             {
                 let target = open.target;
-                cx.defer_in(window, move |this, window, cx| this.run(cmd, target, window, cx));
+                cx.defer_in(window, move |this, window, cx| {
+                    this.run(cmd, target, window, cx)
+                });
             }
             cx.notify();
             return;
@@ -1372,7 +1755,12 @@ impl MapView {
         self.alt.cues() || self.menu.as_ref().is_some_and(|m| m.keyboard)
     }
 
-    fn on_modifiers(&mut self, e: &ModifiersChangedEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_modifiers(
+        &mut self,
+        e: &ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let m = e.modifiers;
         let alt_only = m.alt && !m.control && !m.shift && !m.platform;
         let next = match self.alt {
@@ -1385,7 +1773,11 @@ impl MapView {
                 }
             }
             menu::AltState::Held { other_key } if !m.alt => {
-                if !other_key && self.menu.is_none() && !m.modified() { menu::AltState::Armed(0) } else { menu::AltState::Idle }
+                if !other_key && self.menu.is_none() && !m.modified() {
+                    menu::AltState::Armed(0)
+                } else {
+                    menu::AltState::Idle
+                }
             }
             menu::AltState::Held { .. } if !alt_only => menu::AltState::Held { other_key: true },
             other => other,
@@ -1402,7 +1794,13 @@ impl MapView {
     }
 
     /// 畫布的按鍵；回傳 true 表示處理了。
-    fn canvas_key(&mut self, key: &str, m: Modifiers, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn canvas_key(
+        &mut self,
+        key: &str,
+        m: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let ctrl = m.control;
         let shift = m.shift;
         let alt = m.alt;
@@ -1423,7 +1821,11 @@ impl MapView {
             // 空白鍵：有子節點的選取節點展開／收合。
             ("space", false, false, false) => {
                 self.map.reset_digits();
-                if let Some(n) = self.map.selection().filter(|&n| self.map.doc.tree().has_children(n)) {
+                if let Some(n) = self
+                    .map
+                    .selection()
+                    .filter(|&n| self.map.doc.tree().has_children(n))
+                {
                     self.map.toggle_expanded(n);
                     self.after_select(window, cx);
                 }
@@ -1435,7 +1837,9 @@ impl MapView {
         if key == "escape" {
             self.map.reset_digits();
             if matches!(self.gesture, Gesture::Pan { .. }) {
-                if let Gesture::Pan { start_origin, .. } = std::mem::replace(&mut self.gesture, Gesture::None) {
+                if let Gesture::Pan { start_origin, .. } =
+                    std::mem::replace(&mut self.gesture, Gesture::None)
+                {
                     self.set_origin(start_origin.0, start_origin.1);
                 }
                 cx.notify();
@@ -1599,7 +2003,10 @@ impl MapView {
 /// 應用程式功能表的快捷鍵（§8.2 第 1 項）；編輯中也生效。
 /// 文字框配色：只指定選取色（主題的 accent 在淺色主題裡近乎白色，看不出反白），其餘沿用主題。
 pub(super) fn editor_style() -> InputEditorStyle {
-    InputEditorStyle { selection: paint::color_a(paint::ACCENT, 0.35), ..InputEditorStyle::default() }
+    InputEditorStyle {
+        selection: paint::color_a(paint::ACCENT, 0.35),
+        ..InputEditorStyle::default()
+    }
 }
 
 /// 輸入法組字時，把正在選字的那段反白（畫在文字框之後，用的是文字框這一幀的排版）。
@@ -1615,13 +2022,23 @@ fn ime_target_highlight(input: Entity<TextareaState>) -> impl IntoElement {
                     ime::log(snap.as_ref(), marked.as_ref(), 0);
                     return (marked.is_some(), Vec::new());
                 };
-                let (start, end) = (marked.start + target.start, (marked.start + target.end).min(marked.end));
+                let (start, end) = (
+                    marked.start + target.start,
+                    (marked.start + target.end).min(marked.end),
+                );
                 let mut rects: Vec<Bounds<Pixels>> = Vec::new();
                 for i in start..end {
-                    let Some(b) = state.bounds_for_range(i..i + 1, bounds, window, cx) else { continue };
+                    let Some(b) = state.bounds_for_range(i..i + 1, bounds, window, cx) else {
+                        continue;
+                    };
                     match rects.last_mut() {
-                        Some(last) if last.origin.y == b.origin.y && b.origin.x >= last.origin.x => {
-                            *last = Bounds::from_corners(last.origin, point(b.right().max(last.right()), last.bottom()));
+                        Some(last)
+                            if last.origin.y == b.origin.y && b.origin.x >= last.origin.x =>
+                        {
+                            *last = Bounds::from_corners(
+                                last.origin,
+                                point(b.right().max(last.right()), last.bottom()),
+                            );
                         }
                         _ => rects.push(b),
                     }
@@ -1674,7 +2091,10 @@ impl Render for MapView {
         // 拖曳中：有落點時顯示預覽圖，否則原圖；插入區塊畫在上面。
         let (paint_layout, preview_shift, drop_info, show_marks) = match &self.gesture {
             Gesture::Drag(d) => {
-                let drop = d.target.and_then(|t| layout_rc.box_of(t)).map(|b| (b.rect, d.zones.clone(), d.active.map(|z| z.kind)));
+                let drop = d
+                    .target
+                    .and_then(|t| layout_rc.box_of(t))
+                    .map(|b| (b.rect, d.zones.clone(), d.active.map(|z| z.kind)));
                 match &d.preview {
                     Some((l, dx, dy)) => (l.clone(), (*dx, *dy), drop, false),
                     None => (layout_rc.clone(), (0.0, 0.0), drop, true),
@@ -1704,7 +2124,10 @@ impl Render for MapView {
             move |bounds, window, _cx| window.insert_hitbox(bounds, HitboxBehavior::Normal),
             move |bounds, hitbox, window, cx| {
                 window.paint_quad(fill(bounds, white()));
-                let base = point(bounds.origin.x + px(origin_offset.0), bounds.origin.y + px(origin_offset.1 + center));
+                let base = point(
+                    bounds.origin.x + px(origin_offset.0),
+                    bounds.origin.y + px(origin_offset.1 + center),
+                );
                 let o = point(base.x + px(preview_shift.0), base.y + px(preview_shift.1));
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
                     let input = paint::PaintInput {
@@ -1713,7 +2136,12 @@ impl Render for MapView {
                         marks: &marks,
                         show_marks,
                         marquee,
-                        drop: drop_info.as_ref().map(|(t, z, a)| paint::DropPaint { target: *t, zones: z, active: *a, origin: base }),
+                        drop: drop_info.as_ref().map(|(t, z, a)| paint::DropPaint {
+                            target: *t,
+                            zones: z,
+                            active: *a,
+                            origin: base,
+                        }),
                     };
                     paint::paint(&input, window, cx);
                 });
@@ -1755,7 +2183,12 @@ impl Render for MapView {
         )
         .size_full();
 
-        let mut canvas_area = div().relative().flex_1().min_h_0().overflow_hidden().child(canvas_el);
+        let mut canvas_area = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(canvas_el);
         // 小地圖在編輯框之下：編輯框變長時不會被小地圖蓋住。
         if let Some(m) = self.render_minimap(cx) {
             canvas_area = canvas_area.child(m);
@@ -1773,8 +2206,12 @@ impl Render for MapView {
             let inset_y = layout::PADDING_Y * scale;
             // 文字框右邊固定保留 TEXTAREA_RIGHT_MARGIN 給游標，再多留一點餘裕，免得最後一個字被折到下一行。
             let slack = EDIT_WIDTH_SLACK + widest * 0.01;
-            let w = rect.w.max(inset_x + widest + TEXTAREA_RIGHT_MARGIN + 1.0 + slack);
-            let h = rect.h.max(lines.len().max(1) as f32 * self.line_height * scale + 2.0 * inset_y);
+            let w = rect
+                .w
+                .max(inset_x + widest + TEXTAREA_RIGHT_MARGIN + 1.0 + slack);
+            let h = rect
+                .h
+                .max(lines.len().max(1) as f32 * self.line_height * scale + 2.0 * inset_y);
             let radius = if b.rounded { 6.0 * scale } else { 0.0 };
             canvas_area = canvas_area.child(
                 div()
@@ -1804,7 +2241,6 @@ impl Render for MapView {
             );
         }
 
-
         let status = div()
             .h(px(STATUS_BAR_H))
             .flex()
@@ -1814,9 +2250,21 @@ impl Render for MapView {
             .border_color(rgb(0xd0d0d0))
             .bg(rgb(0xf3f3f3))
             .text_size(px(12.))
-            .child(div().flex_1().px(px(8.)).overflow_hidden().whitespace_nowrap().child(self.status_text()))
+            .child(
+                div()
+                    .flex_1()
+                    .px(px(8.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(self.status_text()),
+            )
             .child(div().h_full().w(px(1.)).bg(rgb(0xd0d0d0)))
-            .child(div().w(px(64.)).px(px(8.)).child(format!("{}%", (self.map.layout.scale * 100.0).round())));
+            .child(
+                div()
+                    .w(px(64.))
+                    .px(px(8.))
+                    .child(format!("{}%", (self.map.layout.scale * 100.0).round())),
+            );
 
         let mut root = div()
             .id("mindmap")
@@ -1829,7 +2277,9 @@ impl Render for MapView {
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &TabKey, window, cx| this.on_tab(false, window, cx)))
-            .on_action(cx.listener(|this, _: &ShiftTabKey, window, cx| this.on_tab(true, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &ShiftTabKey, window, cx| this.on_tab(true, window, cx)),
+            )
             .on_action(cx.listener(|this, _: &CommitEdit, window, cx| {
                 this.commit_edit(true, window, cx);
             }))
@@ -1837,12 +2287,18 @@ impl Render for MapView {
             .capture_key_down(cx.listener(Self::on_key))
             .on_modifiers_changed(cx.listener(Self::on_modifiers))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                let target = paths.paths().iter().find(|p| files::is_openable(p)).cloned();
+                let target = paths
+                    .paths()
+                    .iter()
+                    .find(|p| files::is_openable(p))
+                    .cloned();
                 if let Some(path) = target {
                     cx.defer_in(window, move |this, window, cx| {
                         window.activate_window();
                         this.commit_edit(false, window, cx);
-                        this.confirm_unsaved(window, cx, move |this, window, cx| this.load_path(&path, window, cx));
+                        this.confirm_unsaved(window, cx, move |this, window, cx| {
+                            this.load_path(&path, window, cx)
+                        });
                     });
                 }
                 let _ = this;
