@@ -69,6 +69,7 @@ Level1,Level2,Level3
 | `*` / 數字鍵盤 `/` | 展開或收合整個子樹 |
 | `Shift+→` / `Shift+←` | 展開／收合 |
 | `Ctrl+Enter` | 開啟節點文件 |
+| `Ctrl+Delete` | 刪除節點文件（移到資源回收筒） |
 | `Ctrl` + 滾輪、`Ctrl++` / `Ctrl+-` | 縮放 |
 | `Ctrl+0` / `Ctrl+Alt+0` | 重設縮放／符合視窗 |
 | `Shift+Alt+I` / `Shift+Alt+N` | 顯示編號／顯示子節點數 |

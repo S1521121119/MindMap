@@ -1,4 +1,4 @@
-//! 節點文件與存檔的檔案動作（§10.5、§10.9）。程式從不刪除文件檔。
+//! 節點文件與存檔的檔案動作（§10.5、§10.9）。只有使用者用「刪除文件」明確要求時才刪文件檔，而且是移到資源回收筒。
 
 use std::collections::HashSet;
 use std::fs;
@@ -39,6 +39,45 @@ pub fn ensure_doc(dir: &Path, uid: Uid, name: &str) -> Result<PathBuf, String> {
     }
     let result = fs::create_dir_all(dir).and_then(|_| fs::write(&path, format!("# {name}\r\n")));
     result.map(|_| path.clone()).map_err(|e| format!("無法建立文件：{}\n{e}", path.display()))
+}
+
+/// 刪除節點文件：Windows 上移到資源回收筒（可以還原），其他平台直接刪除。文件本來就不在時視為成功。
+pub fn delete_doc(dir: &Path, uid: Uid) -> Result<(), String> {
+    let path = doc_path(dir, uid);
+    if !path.exists() {
+        return Ok(());
+    }
+    recycle(&path).map_err(|e| format!("無法刪除文件：{}\n{e}", path.display()))
+}
+
+#[cfg(windows)]
+fn recycle(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW, SHFileOperationW};
+    use windows::core::PCWSTR;
+
+    // pFrom 是以兩個 NUL 結尾的路徑清單。
+    let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
+    from.extend([0, 0]);
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
+        ..Default::default()
+    };
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code != 0 {
+        return Err(format!("錯誤碼 {code:#x}"));
+    }
+    if op.fAnyOperationsAborted.as_bool() || path.exists() {
+        return Err("檔案沒有刪除。".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn recycle(path: &Path) -> Result<(), String> {
+    fs::remove_file(path).map_err(|e| e.to_string())
 }
 
 /// 貼上或拖曳複製後的文件複製結果。

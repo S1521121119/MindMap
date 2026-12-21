@@ -2,6 +2,7 @@
 
 mod files;
 mod html_export;
+mod ime;
 mod image;
 mod minimap;
 mod menu;
@@ -11,7 +12,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use gpui_kit::base::input::{InputEditorStyle, InputEvent, Textarea, TextareaState};
+use gpui_kit::base::input::{EditorScrollbarContext, InputEditorStyle, InputEvent, Textarea, TextareaState};
 use gpui_kit::*;
 
 use crate::document::{Document, TreeEdited};
@@ -37,6 +38,8 @@ const WHEEL_NOTCH: f32 = 120.0;
 const MENU_BAR_H: f32 = 26.0;
 /// gpui-base 的多行文字框在換行寬度右側保留的空間（input/base/element.rs 的 RIGHT_MARGIN）。
 const TEXTAREA_RIGHT_MARGIN: f32 = 10.0;
+/// 編輯框寬度多留的空間：文字框實際排版的字寬和量測值可能差一點點，沒有餘裕時最後一個字會被折到下一行。
+const EDIT_WIDTH_SLACK: f32 = 4.0;
 const STATUS_BAR_H: f32 = 24.0;
 
 pub fn run() {
@@ -140,6 +143,8 @@ pub struct MapView {
     overlay: Option<files::Overlay>,
     /// 正在小地圖上按住拖曳。
     minimap_drag: bool,
+    /// `Alt` 鍵的狀態（功能表便捷鍵底線、單按 `Alt` 待命）。
+    alt: menu::AltState,
 }
 
 impl MapView {
@@ -161,12 +166,14 @@ impl MapView {
             first_click: None,
             overlay: None,
             minimap_drag: false,
+            alt: menu::AltState::Idle,
         };
         let entity = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             entity.update(cx, |this, cx| this.request_close(window, cx)).unwrap_or(true)
         });
         cx.observe_window_activation(window, |this, window, cx| {
+            this.alt = menu::AltState::Idle;
             if window.is_window_active() {
                 this.refresh_docs();
                 this.needs_layout = true;
@@ -355,6 +362,8 @@ impl MapView {
         let input = cx.new(|cx| {
             let mut state = TextareaState::new(window, cx).soft_wrap(true);
             state.set_editor_style(editor_style());
+            // 編輯框的大小跟著文字長，不需要捲軸；捲軸出現時會蓋住文字、看起來像換行錯亂。
+            state.set_scrollbar_renderer(Some(Rc::new(|_: EditorScrollbarContext, _: &mut Window, _: &mut App| Empty.into_any_element())));
             state.set_value(text.to_string(), window, cx);
             if select_all {
                 state.select_all(window, cx);
@@ -613,6 +622,11 @@ impl MapView {
             Cmd::OpenDoc => {
                 if let Some(n) = self.subject(target) {
                     self.open_doc(n, window, cx);
+                }
+            }
+            Cmd::DeleteDoc => {
+                if let Some(n) = self.subject(target) {
+                    self.delete_doc(n, window, cx);
                 }
             }
             Cmd::ExpandAll | Cmd::CollapseAll => {
@@ -874,6 +888,27 @@ impl MapView {
         }
     }
 
+    /// 刪除節點文件（§10.9）：確認後把文件檔移到資源回收筒，節點本身不動。
+    fn delete_doc(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        let tree = self.map.doc.tree();
+        let Some(uid) = tree.uid(node).filter(|u| self.map.docs.contains(u)) else { return };
+        let Some(dir) = self.docs_dir() else { return };
+        let message = format!("是否要刪除「{}」的文件？\n\n文件會移到資源回收筒。", tree.name(node));
+        self.ask(PromptLevel::Warning, "刪除文件", &message, &["是", "否"], window, cx, move |this, answer, window, cx| {
+            if answer != 0 {
+                return;
+            }
+            match docs::delete_doc(&dir, uid) {
+                Ok(()) => {
+                    this.map.docs.remove(&uid);
+                    this.relayout(window);
+                    cx.notify();
+                }
+                Err(msg) => this.alert("刪除文件", &msg, window, cx, |_, _, _| {}),
+            }
+        });
+    }
+
     // ---- 滑鼠（§8.1）----
 
     fn graph_hit(&self, p: Point<Pixels>) -> (Option<NodeId>, Option<Icon>) {
@@ -890,6 +925,7 @@ impl MapView {
     }
 
     fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.alt = menu::AltState::Idle;
         self.menu = None;
         let editing = self.edit.is_some();
         match e.button {
@@ -1235,35 +1271,63 @@ impl MapView {
             }
             return;
         }
+        if let menu::AltState::Held { other_key } = &mut self.alt {
+            *other_key = true;
+        }
         // Alt+字母開功能表列的選單。
         if let Some(i) = menu::bar_for_key(key, &m) {
             cx.stop_propagation();
-            self.commit_edit(false, window, cx);
-            self.menu = Some(menu::OpenMenu::bar(self, i, true, cx));
+            self.open_bar_by_key(i, window, cx);
+            return;
+        }
+        // 單按 Alt 放開後待命：字母開對應選單，←→ 換標題，Enter／↓ 開反白的選單，其他鍵取消。
+        if let menu::AltState::Armed(armed) = self.alt
+            && self.menu.is_none()
+        {
+            cx.stop_propagation();
+            self.alt = menu::AltState::Idle;
+            let n = menu::BAR_COUNT;
+            match key {
+                "left" => self.alt = menu::AltState::Armed((armed + n - 1) % n),
+                "right" => self.alt = menu::AltState::Armed((armed + 1) % n),
+                "enter" | "down" | "space" => self.open_bar_by_key(armed, window, cx),
+                _ if m.modified() => {}
+                _ => {
+                    if let Some(i) = menu::bar_for_mnemonic(key) {
+                        self.open_bar_by_key(i, window, cx);
+                    }
+                }
+            }
             cx.notify();
             return;
         }
-        // 選單開著：方向鍵移動反白、Enter 執行、Esc 關閉，其他按鍵不處理。
+        // 選單開著：方向鍵移動反白、Enter 執行、Esc 關閉、字母選便捷鍵，其他按鍵不處理。
         if let Some(open) = self.menu.as_mut() {
             cx.stop_propagation();
+            let mut run = None;
             match key {
-                "escape" => self.menu = None,
+                "escape" if !open.escape() => self.menu = None,
+                "escape" => {}
                 "up" => open.move_highlight(-1),
                 "down" => open.move_highlight(1),
+                "left" if open.left() => {}
+                "right" if open.right() => {}
                 "left" | "right" => {
                     if let Some(b) = open.bar_index {
-                        let next = if key == "left" { (b + 3) % 4 } else { (b + 1) % 4 };
+                        let n = menu::BAR_COUNT;
+                        let next = if key == "left" { (b + n - 1) % n } else { (b + 1) % n };
                         self.menu = Some(menu::OpenMenu::bar(self, next, true, cx));
                     }
                 }
-                "enter" | "space" => {
-                    if let Some(cmd) = open.highlighted_cmd() {
-                        let target = open.target;
-                        self.menu = None;
-                        cx.defer_in(window, move |this, window, cx| this.run(cmd, target, window, cx));
-                    }
-                }
+                "enter" | "space" => run = open.activate(),
+                _ if !m.control && !m.platform => run = open.mnemonic(key).flatten(),
                 _ => {}
+            }
+            if let Some(cmd) = run
+                && let Some(open) = self.menu.take()
+            {
+                let target = open.target;
+                cx.defer_in(window, move |this, window, cx| this.run(cmd, target, window, cx));
             }
             cx.notify();
             return;
@@ -1295,7 +1359,41 @@ impl MapView {
         }
     }
 
+    /// 用鍵盤開功能表列第 `i` 個選單（顯示便捷鍵底線、反白第一項）。
+    fn open_bar_by_key(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.alt = menu::AltState::Idle;
+        self.commit_edit(false, window, cx);
+        self.menu = Some(menu::OpenMenu::bar(self, i, true, cx));
+        cx.notify();
+    }
+
+    /// 功能表要不要顯示便捷鍵底線：按住或單按 Alt，或選單是用鍵盤開的。
+    fn show_menu_cues(&self) -> bool {
+        self.alt.cues() || self.menu.as_ref().is_some_and(|m| m.keyboard)
+    }
+
     fn on_modifiers(&mut self, e: &ModifiersChangedEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let m = e.modifiers;
+        let alt_only = m.alt && !m.control && !m.shift && !m.platform;
+        let next = match self.alt {
+            _ if alt_only && !matches!(self.alt, menu::AltState::Held { .. }) => {
+                // 選單開著時按 Alt 關掉選單（同 WinForms）。
+                if self.menu.take().is_some() || matches!(self.alt, menu::AltState::Armed(_)) {
+                    menu::AltState::Held { other_key: true }
+                } else {
+                    menu::AltState::Held { other_key: false }
+                }
+            }
+            menu::AltState::Held { other_key } if !m.alt => {
+                if !other_key && self.menu.is_none() && !m.modified() { menu::AltState::Armed(0) } else { menu::AltState::Idle }
+            }
+            menu::AltState::Held { .. } if !alt_only => menu::AltState::Held { other_key: true },
+            other => other,
+        };
+        if next != self.alt {
+            self.alt = next;
+            cx.notify();
+        }
         if matches!(self.gesture, Gesture::Drag(_)) {
             let p = window.mouse_position();
             self.update_drag(p, e.modifiers.control, window);
@@ -1377,6 +1475,7 @@ impl MapView {
             ("v", true, true, false) => Some(Cmd::Paste(PasteMode::Before)),
             ("v", true, false, true) => Some(Cmd::Paste(PasteMode::Child)),
             ("delete", false, false, false) => Some(Cmd::Delete),
+            ("delete", true, false, false) => Some(Cmd::DeleteDoc),
             ("f2", false, false, false) => Some(Cmd::Rename),
             ("i", true, false, false) => Some(Cmd::InsertAfter),
             ("i", true, true, false) => Some(Cmd::InsertBefore),
@@ -1501,6 +1600,49 @@ impl MapView {
 /// 文字框配色：只指定選取色（主題的 accent 在淺色主題裡近乎白色，看不出反白），其餘沿用主題。
 pub(super) fn editor_style() -> InputEditorStyle {
     InputEditorStyle { selection: paint::color_a(paint::ACCENT, 0.35), ..InputEditorStyle::default() }
+}
+
+/// 輸入法組字時，把正在選字的那段反白（畫在文字框之後，用的是文字框這一幀的排版）。
+fn ime_target_highlight(input: Entity<TextareaState>) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, cx| {
+            let rects = input.update(cx, |state, cx| {
+                let marked = state.marked_text_range(window, cx);
+                let snap = marked.as_ref().and_then(|_| ime::snapshot());
+                let target = snap.as_ref().and_then(|s| s.target());
+                let (Some(marked), Some(target)) = (marked.clone(), target) else {
+                    ime::log(snap.as_ref(), marked.as_ref(), 0);
+                    return (marked.is_some(), Vec::new());
+                };
+                let (start, end) = (marked.start + target.start, (marked.start + target.end).min(marked.end));
+                let mut rects: Vec<Bounds<Pixels>> = Vec::new();
+                for i in start..end {
+                    let Some(b) = state.bounds_for_range(i..i + 1, bounds, window, cx) else { continue };
+                    match rects.last_mut() {
+                        Some(last) if last.origin.y == b.origin.y && b.origin.x >= last.origin.x => {
+                            *last = Bounds::from_corners(last.origin, point(b.right().max(last.right()), last.bottom()));
+                        }
+                        _ => rects.push(b),
+                    }
+                }
+                ime::log(snap.as_ref(), Some(&marked), rects.len());
+                (true, rects)
+            });
+            let (composing, rects) = rects;
+            // 輸入法在組字中移動選字位置時不一定會通知文字框，組字期間每一幀都重查一次。
+            if composing {
+                window.request_animation_frame();
+            }
+            for r in rects {
+                window.paint_quad(fill(r, paint::color_a(paint::ACCENT, 0.35)));
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 fn app_shortcut(key: &str, m: Modifiers) -> Option<Cmd> {
@@ -1629,8 +1771,9 @@ impl Render for MapView {
             let widest = lines.iter().map(|l| measure(l)).fold(0.0, f32::max) * scale;
             let inset_x = b.name_x - rect.x;
             let inset_y = layout::PADDING_Y * scale;
-            // 文字框右邊固定保留 TEXTAREA_RIGHT_MARGIN 給游標，寬度不夠時最後一個字會被折到下一行。
-            let w = rect.w.max(inset_x + widest + TEXTAREA_RIGHT_MARGIN + 1.0);
+            // 文字框右邊固定保留 TEXTAREA_RIGHT_MARGIN 給游標，再多留一點餘裕，免得最後一個字被折到下一行。
+            let slack = EDIT_WIDTH_SLACK + widest * 0.01;
+            let w = rect.w.max(inset_x + widest + TEXTAREA_RIGHT_MARGIN + 1.0 + slack);
             let h = rect.h.max(lines.len().max(1) as f32 * self.line_height * scale + 2.0 * inset_y);
             let radius = if b.rounded { 6.0 * scale } else { 0.0 };
             canvas_area = canvas_area.child(
@@ -1651,7 +1794,13 @@ impl Render for MapView {
                     .text_size(px(FONT_PX * scale))
                     .line_height(px(self.line_height * scale))
                     .text_color(black())
-                    .child(Textarea::new(&session.input)),
+                    .child(
+                        div()
+                            .relative()
+                            .size_full()
+                            .child(Textarea::new(&session.input))
+                            .child(ime_target_highlight(session.input.clone())),
+                    ),
             );
         }
 
