@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use crate::tree::{NodeId, ROOT, Tree};
+use crate::tree::{NodeId, ROOT, TaskState, Tree};
 
 pub const CAPACITY: usize = 50;
 
@@ -16,6 +16,14 @@ pub struct MoveRec {
     pub to_parent: NodeId,
     pub to_index: usize,
     pub to_name: String,
+}
+
+/// 一個節點 TaskNode 狀態的變化（`None` 是一般節點）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TaskChange {
+    pub node: NodeId,
+    pub before: Option<TaskState>,
+    pub after: Option<TaskState>,
 }
 
 #[derive(Clone, Debug)]
@@ -41,6 +49,11 @@ pub enum Step {
         recs: Vec<MoveRec>,
     },
     Group(Vec<Step>),
+    /// TaskNode 狀態的快照：`targets` 是使用者切換的節點；空的表示只是結構異動附帶的連動。
+    SetTask {
+        targets: Vec<NodeId>,
+        changes: Vec<TaskChange>,
+    },
 }
 
 /// 套用一步的結果。
@@ -50,6 +63,8 @@ pub struct Applied {
     pub nodes: Vec<NodeId>,
     pub tree_changed: bool,
     pub clears_selection: bool,
+    /// 只是附帶的連動：和其他步驟合併時不決定焦點與節點。
+    pub secondary: bool,
 }
 
 impl Step {
@@ -60,6 +75,7 @@ impl Step {
                 nodes: Vec::new(),
                 tree_changed: false,
                 clears_selection: !undo,
+                secondary: false,
             },
             Step::Structure {
                 parent,
@@ -77,6 +93,7 @@ impl Step {
                         nodes,
                         tree_changed: true,
                         clears_selection: false,
+                        secondary: false,
                     }
                 } else {
                     for &n in &nodes {
@@ -96,6 +113,7 @@ impl Step {
                         nodes,
                         tree_changed: true,
                         clears_selection: false,
+                        secondary: false,
                     }
                 }
             }
@@ -106,6 +124,7 @@ impl Step {
                     nodes: vec![*node],
                     tree_changed: true,
                     clears_selection: false,
+                    secondary: false,
                 }
             }
             Step::Move(recs) => {
@@ -116,6 +135,7 @@ impl Step {
                     nodes,
                     tree_changed: true,
                     clears_selection: false,
+                    secondary: false,
                 }
             }
             Step::Wrap {
@@ -137,6 +157,7 @@ impl Step {
                         nodes,
                         tree_changed: true,
                         clears_selection: false,
+                        secondary: false,
                     }
                 } else {
                     tree.attach_at(*parent, *index, *group);
@@ -146,7 +167,20 @@ impl Step {
                         nodes: vec![*group],
                         tree_changed: true,
                         clears_selection: false,
+                        secondary: false,
                     }
+                }
+            }
+            Step::SetTask { targets, changes } => {
+                for c in changes {
+                    tree.set_task(c.node, if undo { c.before } else { c.after });
+                }
+                Applied {
+                    focus: targets.first().copied(),
+                    nodes: targets.clone(),
+                    tree_changed: true,
+                    clears_selection: false,
+                    secondary: targets.is_empty(),
                 }
             }
             Step::Group(steps) => {
@@ -189,7 +223,13 @@ fn apply_attach(tree: &mut Tree, recs: &[MoveRec], undo: bool) {
 
 fn merge(results: Vec<Applied>) -> Applied {
     let clears = results.iter().any(|r| r.clears_selection);
-    let changed: Vec<&Applied> = results.iter().filter(|r| r.tree_changed).collect();
+    let mut changed: Vec<&Applied> = results
+        .iter()
+        .filter(|r| r.tree_changed && !r.secondary)
+        .collect();
+    if changed.is_empty() {
+        changed = results.iter().filter(|r| r.tree_changed).collect();
+    }
     let mut out = match changed.len() {
         0 => results.first().cloned().unwrap_or_default(),
         1 => changed[0].clone(),
@@ -201,6 +241,7 @@ fn merge(results: Vec<Applied>) -> Applied {
                 .collect(),
             tree_changed: true,
             clears_selection: false,
+            secondary: false,
         },
     };
     out.clears_selection = clears;
@@ -277,7 +318,17 @@ impl History {
         Some(step.apply(tree, true))
     }
 
-    pub fn last_mut(&mut self) -> Option<&mut Step> {
-        self.undo.back_mut()
+    /// 最新一步的 Wrap：可能單獨一步，或是後面跟著連動的 SetTask。
+    pub fn last_wrap_mut(&mut self) -> Option<&mut Step> {
+        match self.undo.back_mut()? {
+            s @ Step::Wrap { .. } => Some(s),
+            Step::Group(steps)
+                if matches!(steps.first(), Some(Step::Wrap { .. }))
+                    && steps[1..].iter().all(|s| matches!(s, Step::SetTask { .. })) =>
+            {
+                steps.first_mut()
+            }
+            _ => None,
+        }
     }
 }

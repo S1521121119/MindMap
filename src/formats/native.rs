@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use serde_json::Value;
 
 use crate::formats::Warnings;
-use crate::tree::{ROOT, Subtree, Tree, Uid, normalize_name};
+use crate::tree::{ROOT, Subtree, TaskState, Tree, Uid, normalize_name};
 
 pub const VERSION: u64 = 1;
 
@@ -43,6 +43,9 @@ fn write_list(nodes: &[Subtree], level: usize, out: &mut String) {
         ));
         if let Some(uid) = n.uid {
             out.push_str(&format!(",\r\n{pad}  \"uid\": \"{uid}\""));
+        }
+        if let Some(task) = n.task {
+            out.push_str(&format!(",\r\n{pad}  \"type\": \"{}\"", task.key()));
         }
         if !n.children.is_empty() {
             out.push_str(&format!(",\r\n{pad}  \"children\": [\r\n"));
@@ -169,6 +172,20 @@ impl Ctx {
                 Some(u) => u,
             };
             self.seen.insert(uid);
+            // 不認得的 type 當成一般節點，存檔時就不再寫出。
+            let task = match obj.get("type") {
+                None => None,
+                Some(v) => {
+                    let task = v.as_str().and_then(TaskState::from_key);
+                    if task.is_none() {
+                        self.warnings.push(format!(
+                            "節點的 type 無法辨識，已當成一般節點：{}",
+                            show(&my_path)
+                        ));
+                    }
+                    task
+                }
+            };
             let children = match obj.get("children") {
                 None => Vec::new(),
                 Some(Value::Array(kids)) => self.list(kids, &my_path, true),
@@ -181,6 +198,7 @@ impl Ctx {
             out.push(Subtree {
                 name,
                 uid: Some(uid),
+                task,
                 children,
             });
         }
@@ -260,6 +278,33 @@ mod tests {
     }
 
     #[test]
+    fn task_type_roundtrip_and_unknown_values() {
+        let mut t = sample();
+        let axis = t.add_path(&["Device", "Motor", "Axis \"X\""]).unwrap();
+        let info = t.add_path(&["Device", "Info"]).unwrap();
+        t.set_task(axis, Some(TaskState::OnGoing));
+        t.set_task(info, Some(TaskState::Done));
+        let text = write(&t);
+        assert!(text.contains("\"type\": \"on-going\""));
+        assert!(text.contains("\"type\": \"done\""));
+        assert_eq!(text.matches("\"type\"").count(), 2);
+        let (back, w) = read(&text).unwrap();
+        assert!(w.is_empty());
+        assert_eq!(write(&back), text);
+
+        let u = "0123456789abcdef0123456789abcdef";
+        let text = format!(
+            r#"{{"format":"mindmap","version":1,"nodes":[{{"name":"A","uid":"{u}","type":"blocked"}},{{"name":"B","type":"to-do"}}]}}"#
+        );
+        let (tree, w) = read(&text).unwrap();
+        let a = tree.children(ROOT)[0];
+        assert_eq!(tree.task(a), None);
+        assert_eq!(tree.task(tree.children(ROOT)[1]), Some(TaskState::ToDo));
+        assert!(w.joined().contains("type 無法辨識，已當成一般節點：A"));
+        assert!(!write(&tree).contains("blocked"));
+    }
+
+    #[test]
     fn bom_and_empty_nodes() {
         let (t, _) = read("\u{feff}{\"format\":\"mindmap\",\"version\":1,\"nodes\":[]}").unwrap();
         assert!(t.is_empty());
@@ -271,6 +316,7 @@ mod tests {
         let s = Subtree {
             name: "X".into(),
             uid: Some(Uid::random()),
+            task: None,
             children: vec![],
         };
         let s2 = Subtree {
