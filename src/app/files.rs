@@ -14,7 +14,7 @@ use super::image::{self, Png};
 use crate::docs;
 use crate::document::{Document, UNTITLED};
 use crate::formats::{Warnings, csv, native, tree_text};
-use crate::tree::ROOT;
+use crate::tree::{NodeId, ROOT, Tree};
 
 /// 應用程式內的模態視窗。
 pub enum Overlay {
@@ -157,6 +157,8 @@ impl MapView {
                 } else {
                     e.to_string()
                 };
+                // 開不了的檔案（例如已經刪掉）從最近開啟的清單拿掉。
+                super::recent::remove(path);
                 self.alert("開啟", &msg, window, cx, |_, _, _| {});
                 return;
             }
@@ -189,6 +191,7 @@ impl MapView {
             }
         };
         self.load_document(doc, window, cx);
+        super::recent::add(path);
         if !warnings.is_empty() {
             self.alert("開啟", &warnings.joined(), window, cx, |_, _, _| {});
         }
@@ -292,6 +295,7 @@ impl MapView {
         doc.display_name = file_name(path);
         doc.csv_source = None;
         doc.dirty = false;
+        super::recent::add(path);
         if moved {
             self.refresh_docs();
             self.relayout(window);
@@ -359,17 +363,35 @@ impl MapView {
 
     // ---- 匯出（§10.7）----
 
-    pub(super) fn export_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 要匯出的樹：`part` 為 None 時是整份檔案，否則是選取項目的範圍（從共同祖先起算）。
+    fn export_tree(&self, part: Option<&[NodeId]>) -> Tree {
+        match part {
+            Some(nodes) => self.map.doc.tree().selection_subtree(nodes).0,
+            None => self.map.doc.tree().clone(),
+        }
+    }
+
+    pub(super) fn export_csv(
+        &mut self,
+        part: Option<Vec<NodeId>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.commit_edit(false, window, cx);
-        match csv::write(self.map.doc.tree()) {
+        match csv::write(&self.export_tree(part.as_deref())) {
             Ok(text) => self.open_text_preview(TextExport::Csv, text, window, cx),
             Err(msg) => self.alert(TextExport::Csv.title(), &msg, window, cx, |_, _, _| {}),
         }
     }
 
-    pub(super) fn export_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn export_text(
+        &mut self,
+        part: Option<Vec<NodeId>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.commit_edit(false, window, cx);
-        let text = tree_text::write(self.map.doc.tree());
+        let text = tree_text::write(&self.export_tree(part.as_deref()));
         self.open_text_preview(TextExport::Tree, text, window, cx);
     }
 
@@ -430,16 +452,24 @@ impl MapView {
         .detach();
     }
 
-    /// 在背景畫出整張圖，畫好後 `preview` 為 true 時開預覽，否則直接開另存對話框。
+    /// 在背景畫出整張圖（`part` 有值時只畫選取項目的範圍），畫好後 `preview` 為 true 時開預覽，否則直接開另存對話框。
     pub(super) fn export_image(
         &mut self,
         preview: bool,
+        part: Option<Vec<NodeId>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.commit_edit(false, window, cx);
         self.relayout(window);
-        let layout = (*self.map.layout).clone();
+        let layout = match part {
+            Some(nodes) => {
+                let (mut sub, _) = self.map.part(&nodes);
+                sub.relayout(&mut |s: &str| Self::text_width(window, s), self.line_height);
+                (*sub.layout).clone()
+            }
+            None => (*self.map.layout).clone(),
+        };
         let title = if preview {
             "匯出圖片"
         } else {
@@ -479,11 +509,16 @@ impl MapView {
     }
 
     /// 匯出網頁；有節點文件又有未存變更時先提醒存檔。
-    pub(super) fn export_html(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn export_html(
+        &mut self,
+        part: Option<Vec<NodeId>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.commit_edit(false, window, cx);
         // mermaid 轉圖萬一 panic，發行版（panic = "abort"）會直接結束，所以有文件又有未存變更時先問要不要存檔。
         if !self.map.doc.dirty || self.map.docs.is_empty() {
-            self.start_html_export(window, cx);
+            self.start_html_export(part, window, cx);
             return;
         }
         let message = format!(
@@ -497,22 +532,35 @@ impl MapView {
             &["是", "否", "取消"],
             window,
             cx,
-            |this, answer, window, cx| match answer {
-                0 => this.save(false, window, cx, |this, saved, window, cx| {
+            move |this, answer, window, cx| match answer {
+                0 => this.save(false, window, cx, move |this, saved, window, cx| {
                     if saved {
-                        this.start_html_export(window, cx);
+                        this.start_html_export(part, window, cx);
                     }
                 }),
-                1 => this.start_html_export(window, cx),
+                1 => this.start_html_export(part, window, cx),
                 _ => {}
             },
         );
     }
 
-    /// 在背景把整棵樹（含節點文件）轉成單一網頁檔，轉好再開另存對話框。
-    fn start_html_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 在背景把整棵樹（`part` 有值時是選取項目的範圍，含節點文件）轉成單一網頁檔，轉好再開另存對話框。
+    fn start_html_export(
+        &mut self,
+        part: Option<Vec<NodeId>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         const TITLE: &str = "匯出網頁";
-        let map = &self.map;
+        let (sub, selected) = match part {
+            Some(nodes) => {
+                let (sub, ids) = self.map.part(&nodes);
+                let selected = self.map.selection().and_then(|s| ids.get(&s).copied());
+                (Some(sub), selected)
+            }
+            None => (None, self.map.selection()),
+        };
+        let map = sub.as_ref().unwrap_or(&self.map);
         let tree = map.doc.tree().clone();
         let expanded = tree
             .descendants(ROOT)
@@ -527,7 +575,7 @@ impl MapView {
             title,
             tree,
             expanded,
-            selected: map.selection(),
+            selected,
             docs_dir: self.docs_dir(),
             with_docs: map.docs.clone(),
         };

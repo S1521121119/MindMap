@@ -7,7 +7,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::MapView;
-use crate::interaction::PasteMode;
+use crate::interaction::{PasteMode, Reorder};
 use crate::tree::NodeId;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -16,12 +16,17 @@ pub enum Cmd {
     Open,
     Save,
     SaveAs,
+    /// 開啟「最近開啟的檔案」第幾筆（從 0 起算）。
+    OpenRecent(usize),
+    ClearRecent,
     Exit,
     Import,
     ExportCsv,
     ExportText,
     ExportImage,
     ExportHtml,
+    /// 只匯出選取的項目（右鍵選單）。
+    ExportSelection(Export),
     SaveImage,
     Undo,
     Redo,
@@ -29,6 +34,7 @@ pub enum Cmd {
     Copy,
     CopyPath,
     Paste(PasteMode),
+    Reorder(Reorder),
     Delete,
     SelectAll,
     InsertAfter,
@@ -47,6 +53,15 @@ pub enum Cmd {
     ZoomReset,
     ZoomFit,
     ToggleMark,
+}
+
+/// 匯出格式。
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Export {
+    Text,
+    Csv,
+    Image,
+    Html,
 }
 
 pub enum Entry {
@@ -183,6 +198,28 @@ pub struct OpenMenu {
     pub keyboard: bool,
 }
 
+/// 「最近開啟的檔案」子選單：清空、分隔線、`01:`～`10:` 各筆路徑（沒有記錄的不顯示）。
+fn recent_menu() -> Entry {
+    let list = super::recent::load();
+    let mut entries = vec![item(
+        "清空最近使用的檔案(&C)",
+        "",
+        !list.is_empty(),
+        Cmd::ClearRecent,
+    )];
+    if !list.is_empty() {
+        entries.push(Entry::Sep);
+    }
+    entries.extend(list.iter().enumerate().map(|(i, p)| {
+        // 便捷鍵是編號的最後一位數（01～09 → 1～9，10 → 0）；路徑裡的 `&` 要寫成 `&&`。
+        let n = format!("{:02}", i + 1);
+        let path = p.display().to_string().replace('&', "&&");
+        let label = format!("{}&{}: {path}", &n[..1], &n[1..]);
+        item(&label, "", true, Cmd::OpenRecent(i))
+    }));
+    sub("最近開啟的檔案(&R)", entries)
+}
+
 /// 功能表列標題；`&` 後的字母是 `Alt` 快速鍵。
 const BAR_TITLES: [&str; 4] = ["檔案(&F)", "編輯(&E)", "檢視(&V)", "工具(&T)"];
 pub const BAR_COUNT: usize = BAR_TITLES.len();
@@ -232,6 +269,8 @@ impl OpenMenu {
                 item("開啟舊檔(&O)...", "Ctrl+O", true, Cmd::Open),
                 item("儲存(&S)", "Ctrl+S", true, Cmd::Save),
                 item("另存新檔(&A)...", "Ctrl+Shift+S", true, Cmd::SaveAs),
+                Entry::Sep,
+                recent_menu(),
                 Entry::Sep,
                 item("結束(&X)", "Alt+F4", true, Cmd::Exit),
             ],
@@ -430,7 +469,7 @@ impl OpenMenu {
             let clip = view.has_clipboard_nodes(cx) || map.cut.is_some();
             let parent = tree.parent(t).unwrap_or(crate::tree::ROOT);
             let sib_ok = clip && !map.in_cut_subtree(parent);
-            let child_ok = clip && !tree.has_children(t) && !map.in_cut_subtree(t);
+            let child_ok = clip && !map.in_cut_subtree(t);
             entries.extend([
                 Entry::Sep,
                 item("插入之前", "Ctrl+Shift+I", drawn, Cmd::InsertBefore),
@@ -465,6 +504,41 @@ impl OpenMenu {
                     "Ctrl+Alt+V",
                     child_ok,
                     Cmd::Paste(PasteMode::Child),
+                ),
+                item(
+                    "貼上作為第一個子節點",
+                    "Ctrl+Alt+Shift+V",
+                    child_ok,
+                    Cmd::Paste(PasteMode::ChildFirst),
+                ),
+                sub(
+                    "匯出選取項目",
+                    vec![
+                        item(
+                            "樹狀圖 (.txt)...",
+                            "",
+                            true,
+                            Cmd::ExportSelection(Export::Text),
+                        ),
+                        item(
+                            "表格 (.csv)...",
+                            "",
+                            true,
+                            Cmd::ExportSelection(Export::Csv),
+                        ),
+                        item(
+                            "圖片 (.png)...",
+                            "",
+                            true,
+                            Cmd::ExportSelection(Export::Image),
+                        ),
+                        item(
+                            "網頁 (.html)...",
+                            "",
+                            true,
+                            Cmd::ExportSelection(Export::Html),
+                        ),
+                    ],
                 ),
                 Entry::Sep,
                 item("刪除", "Del", true, Cmd::Delete),

@@ -7,6 +7,7 @@ mod ime;
 mod menu;
 mod minimap;
 mod paint;
+mod recent;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -19,7 +20,7 @@ use gpui_kit::*;
 
 use crate::document::{Document, TreeEdited};
 use crate::formats::{csv, native, tree_text};
-use crate::interaction::{MindMap, Nav, PasteMode, PendingCut, Zone};
+use crate::interaction::{MindMap, Nav, PasteMode, PendingCut, Reorder, Zone};
 use crate::layout::{self, BoxKind, Layout, MovePreview, Rect};
 use crate::tree::{NodeId, ROOT, Subtree, normalize_name};
 use crate::{docs, layout::wrap};
@@ -684,13 +685,32 @@ impl MapView {
             Cmd::Open => self.open_dialog(window, cx),
             Cmd::Save => self.save(false, window, cx, |_, _, _, _| {}),
             Cmd::SaveAs => self.save(true, window, cx, |_, _, _, _| {}),
+            Cmd::OpenRecent(i) => {
+                if let Some(path) = recent::load().into_iter().nth(i) {
+                    self.confirm_unsaved(window, cx, move |this, window, cx| {
+                        this.load_path(&path, window, cx)
+                    });
+                }
+            }
+            Cmd::ClearRecent => recent::clear(),
             Cmd::Exit => self.close_window(window, cx),
             Cmd::Import => self.import(window, cx),
-            Cmd::ExportCsv => self.export_csv(window, cx),
-            Cmd::ExportText => self.export_text(window, cx),
-            Cmd::ExportImage => self.export_image(true, window, cx),
-            Cmd::ExportHtml => self.export_html(window, cx),
-            Cmd::SaveImage => self.export_image(false, window, cx),
+            Cmd::ExportCsv => self.export_csv(None, window, cx),
+            Cmd::ExportText => self.export_text(None, window, cx),
+            Cmd::ExportImage => self.export_image(true, None, window, cx),
+            Cmd::ExportHtml => self.export_html(None, window, cx),
+            Cmd::ExportSelection(kind) => {
+                let part = Some(self.objects(target)).filter(|n| !n.is_empty());
+                if part.is_some() {
+                    match kind {
+                        menu::Export::Text => self.export_text(part, window, cx),
+                        menu::Export::Csv => self.export_csv(part, window, cx),
+                        menu::Export::Image => self.export_image(true, part, window, cx),
+                        menu::Export::Html => self.export_html(part, window, cx),
+                    }
+                }
+            }
+            Cmd::SaveImage => self.export_image(false, None, window, cx),
             Cmd::Undo | Cmd::Redo => {
                 let e = if cmd == Cmd::Undo {
                     self.map.doc.undo()
@@ -710,6 +730,16 @@ impl MapView {
             }
             Cmd::CopyPath => self.copy_path(target, cx),
             Cmd::Paste(mode) => self.paste(mode, target, window, cx),
+            Cmd::Reorder(how) => {
+                let primary = self.map.selection();
+                let e = self
+                    .map
+                    .reorder_target(how)
+                    .and_then(|(nodes, parent, pos)| {
+                        self.map.doc.move_nodes(&nodes, parent, pos, primary)
+                    });
+                self.after_edit(e, window, cx);
+            }
             Cmd::Delete => self.delete(target, window, cx),
             Cmd::SelectAll => {
                 self.map.select_all();
@@ -962,9 +992,9 @@ impl MapView {
         let dest = match target {
             Some(t) => {
                 let tree = self.map.doc.tree();
-                match mode {
-                    PasteMode::Child => (!tree.has_children(t)).then_some((t, 0)),
-                    _ => {
+                match mode.child_position(tree, t) {
+                    Some(position) => Some((t, position)),
+                    None => {
                         let n = tree.sibling_number(t);
                         tree.parent(t)
                             .map(|p| (p, if mode == PasteMode::After { n } else { n - 1 }))
@@ -1878,6 +1908,11 @@ impl MapView {
             ("v", true, false, false) => Some(Cmd::Paste(PasteMode::After)),
             ("v", true, true, false) => Some(Cmd::Paste(PasteMode::Before)),
             ("v", true, false, true) => Some(Cmd::Paste(PasteMode::Child)),
+            ("v", true, true, true) => Some(Cmd::Paste(PasteMode::ChildFirst)),
+            ("up", false, false, true) => Some(Cmd::Reorder(Reorder::Up)),
+            ("down", false, false, true) => Some(Cmd::Reorder(Reorder::Down)),
+            ("home", false, false, true) => Some(Cmd::Reorder(Reorder::Top)),
+            ("end", false, false, true) => Some(Cmd::Reorder(Reorder::Bottom)),
             ("delete", false, false, false) => Some(Cmd::Delete),
             ("delete", true, false, false) => Some(Cmd::DeleteDoc),
             ("f2", false, false, false) => Some(Cmd::Rename),
@@ -1922,30 +1957,33 @@ impl MapView {
         }
         match (key, ctrl, shift, alt) {
             ("left", false, false, false) => {
-                self.map.nav_left();
-                self.after_select(window, cx);
+                self.nav_left(window, cx);
                 true
             }
             ("right", false, false, false) => {
-                if self.map.nav_right() {
-                    self.relayout(window);
-                    if let Some(s) = self.map.selection() {
-                        self.map.forward_from(s);
-                    }
-                }
-                self.after_select(window, cx);
+                self.nav_right(window, cx);
                 true
             }
+            // Shift+→：收合中就展開；已展開等同 →；沒有子節點不動。
             ("right", false, true, false) => {
                 self.map.reset_digits();
-                self.map.expand_selected();
-                self.after_select(window, cx);
+                let tree = self.map.doc.tree();
+                let has_kids = self.map.selection().is_some_and(|s| tree.has_children(s));
+                if self.map.expand_selected() {
+                    self.after_select(window, cx);
+                } else if has_kids {
+                    self.nav_right(window, cx);
+                }
                 true
             }
+            // Shift+←：展開中就收合；否則等同 ←。
             ("left", false, true, false) => {
                 self.map.reset_digits();
-                self.map.collapse_selected();
-                self.after_select(window, cx);
+                if self.map.collapse_selected() {
+                    self.after_select(window, cx);
+                } else {
+                    self.nav_left(window, cx);
+                }
                 true
             }
             ("*", false, _, false) | ("8", false, true, false) => {
@@ -1968,6 +2006,23 @@ impl MapView {
             }
             _ => false,
         }
+    }
+
+    /// ←：退回父層。
+    fn nav_left(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.map.nav_left();
+        self.after_select(window, cx);
+    }
+
+    /// →：收合中先展開，再沿路徑記憶前進到子節點。
+    fn nav_right(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.map.nav_right() {
+            self.relayout(window);
+            if let Some(s) = self.map.selection() {
+                self.map.forward_from(s);
+            }
+        }
+        self.after_select(window, cx);
     }
 
     fn on_tab(&mut self, _shift: bool, window: &mut Window, cx: &mut Context<Self>) {

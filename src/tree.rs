@@ -428,6 +428,60 @@ impl Tree {
         tree
     }
 
+    /// 選取項目的匯出範圍：從各節點的最近共同祖先開始，只保留通往各節點的路徑，
+    /// 以及各節點的整個子樹（保留 uid 與原本的順序）。共同祖先是樹根時，第一層可能有多個節點。
+    /// 回傳新樹與「原節點 → 新節點」的對照。
+    pub fn selection_subtree(&self, nodes: &[NodeId]) -> (Tree, HashMap<NodeId, NodeId>) {
+        let mut out = Tree::new();
+        let mut map = HashMap::new();
+        let tops = self.top_level(nodes);
+        let paths: Vec<Vec<NodeId>> = tops.iter().map(|&t| self.full_path(t)).collect();
+        let Some(first) = paths.first() else {
+            return (out, map);
+        };
+        // 共同前綴的長度；最後一個就是最近共同祖先。
+        let common = paths.iter().fold(first.len(), |k, p| {
+            k.min(first.iter().zip(p).take_while(|(a, b)| a == b).count())
+        });
+        let mut keep: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+        for (path, &top) in paths.iter().zip(&tops) {
+            keep.extend(&path[common.saturating_sub(1)..]);
+            keep.extend(self.descendants(top));
+        }
+        fn copy(
+            src: &Tree,
+            out: &mut Tree,
+            map: &mut HashMap<NodeId, NodeId>,
+            keep: &std::collections::HashSet<NodeId>,
+            parent: NodeId,
+            n: NodeId,
+        ) {
+            let id = out.new_node(
+                src.name(n).to_string(),
+                src.uid(n).unwrap_or_else(Uid::random),
+            );
+            let end = out.children(parent).len();
+            out.attach_at(parent, end, id);
+            map.insert(n, id);
+            for &c in src.children(n).iter().filter(|c| keep.contains(c)) {
+                copy(src, out, map, keep, id, c);
+            }
+        }
+        let starts: Vec<NodeId> = if common == 0 {
+            self.children(ROOT)
+                .iter()
+                .copied()
+                .filter(|c| keep.contains(c))
+                .collect()
+        } else {
+            vec![first[common - 1]]
+        };
+        for n in starts {
+            copy(self, &mut out, &mut map, &keep, ROOT, n);
+        }
+        (out, map)
+    }
+
     /// 「頂層節點」：祖先也在清單裡的拿掉，保留原順序；也拿掉不在樹裡的與重複的。
     pub fn top_level(&self, ids: &[NodeId]) -> Vec<NodeId> {
         let set: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
@@ -460,6 +514,41 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shape(tree: &Tree, id: NodeId) -> String {
+        let kids: Vec<String> = tree.children(id).iter().map(|&c| shape(tree, c)).collect();
+        if kids.is_empty() {
+            tree.name(id).to_string()
+        } else {
+            format!("{}({})", tree.name(id), kids.join(","))
+        }
+    }
+
+    #[test]
+    fn selection_subtree_starts_at_common_ancestor() {
+        let mut t = Tree::new();
+        let x1 = t.add_path(&["R", "A", "X", "X1"]).unwrap();
+        let y = t.add_path(&["R", "A", "Y"]).unwrap();
+        t.add_path(&["R", "A", "Z"]);
+        let b1 = t.add_path(&["R", "B", "B1"]).unwrap();
+        let s = t.add_path(&["S"]).unwrap();
+        let x = t.parent(x1).unwrap();
+        let a = t.parent(x).unwrap();
+        let sub = |ids: &[NodeId]| shape(&t.selection_subtree(ids).0, ROOT);
+        // 單一節點：就是它的子樹。
+        assert_eq!(sub(&[x]), "(X(X1))");
+        // 同一個父節點：從父節點開始，不含沒選的兄弟 Z。
+        assert_eq!(sub(&[x, y]), "(A(X(X1),Y))");
+        // 祖先與子孫都選時只算頂層。
+        assert_eq!(sub(&[a, x1]), "(A(X(X1),Y,Z))");
+        // 跨分支：從 R 開始，只保留路徑。
+        assert_eq!(sub(&[y, b1]), "(R(A(Y),B(B1)))");
+        // 沒有共同祖先：第一層有多個節點。
+        assert_eq!(sub(&[b1, s]), "(R(B(B1)),S)");
+        assert_eq!(sub(&[]), "");
+        let (out, map) = t.selection_subtree(&[x, y]);
+        assert_eq!(out.uid(map[&y]), t.uid(y));
+    }
 
     #[test]
     fn uid_roundtrip_and_validation() {
