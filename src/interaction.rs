@@ -8,7 +8,9 @@ use crate::document::{Document, EditAction, TreeEdited};
 use crate::layout::{self, BoxKind, Layout, MovePreview, Rect, Reserve};
 use crate::tree::{NodeId, ROOT, Uid};
 
-pub const ZOOM_STEPS: [f32; 17] = [20., 25., 33., 50., 67., 75., 90., 100., 110., 125., 150., 175., 200., 250., 300., 400., 500.];
+pub const ZOOM_STEPS: [f32; 17] = [
+    20., 25., 33., 50., 67., 75., 90., 100., 110., 125., 150., 175., 200., 250., 300., 400., 500.,
+];
 
 /// 延遲剪下：節點先留在原位，記住剪貼簿內容的識別（§8.6、§12 D7）。
 #[derive(Clone, Debug)]
@@ -94,7 +96,8 @@ impl MindMap {
 
     /// 換樹：保留顯示設定與縮放，其他畫面狀態清空（§6.3）。
     pub fn replace_document(&mut self, doc: Document) {
-        let (show_index, show_child_count, zoom) = (self.show_index, self.show_child_count, self.zoom_percent);
+        let (show_index, show_child_count, zoom) =
+            (self.show_index, self.show_child_count, self.zoom_percent);
         let docs = std::mem::take(&mut self.docs);
         let cache = std::mem::take(&mut self.measure_cache);
         *self = MindMap::new(doc);
@@ -109,17 +112,32 @@ impl MindMap {
 
     /// 重新排版。`measure` 是 100% 縮放下的字寬（呼叫端負責量測，這裡負責快取）。
     pub fn relayout(&mut self, measure: &mut dyn FnMut(&str) -> f32, line_height: f32) {
-        self.layout = Rc::new(self.compute_layout(self.preview.clone().as_ref(), measure, line_height));
+        self.layout =
+            Rc::new(self.compute_layout(self.preview.clone().as_ref(), measure, line_height));
         let layout = &self.layout;
-        self.marks.retain(|&n| layout.boxes.iter().any(|b| b.node == Some(n) && b.kind == BoxKind::Normal));
+        self.marks.retain(|&n| {
+            layout
+                .boxes
+                .iter()
+                .any(|b| b.node == Some(n) && b.kind == BoxKind::Normal)
+        });
     }
 
-    pub fn compute_layout(&mut self, preview: Option<&MovePreview>, measure: &mut dyn FnMut(&str) -> f32, line_height: f32) -> Layout {
+    pub fn compute_layout(
+        &mut self,
+        preview: Option<&MovePreview>,
+        measure: &mut dyn FnMut(&str) -> f32,
+        line_height: f32,
+    ) -> Layout {
         // 先把用得到的字串量好，排版本身只讀快取。
         let mut cache = std::mem::take(&mut self.measure_cache);
         let expanded = &self.expanded;
         let tree = self.doc.tree();
-        let cut_nodes: HashSet<NodeId> = self.cut.as_ref().map(|c| c.nodes.iter().copied().collect()).unwrap_or_default();
+        let cut_nodes: HashSet<NodeId> = self
+            .cut
+            .as_ref()
+            .map(|c| c.nodes.iter().copied().collect())
+            .unwrap_or_default();
         let docs = &self.docs;
         let is_expanded = |n: NodeId| expanded.contains(&n);
         let is_cut = |n: NodeId| cut_nodes.contains(&n);
@@ -218,7 +236,11 @@ impl MindMap {
 
     /// 多選，依圖上的前序。
     pub fn marks(&self) -> Vec<NodeId> {
-        self.layout.drawn_nodes().into_iter().filter(|n| self.marks.contains(n)).collect()
+        self.layout
+            .drawn_nodes()
+            .into_iter()
+            .filter(|n| self.marks.contains(n))
+            .collect()
     }
 
     pub fn mark_set(&self) -> &HashSet<NodeId> {
@@ -246,12 +268,19 @@ impl MindMap {
         if !self.marks.is_empty() {
             return self.marks();
         }
-        self.selection().filter(|&s| self.is_drawn(s)).into_iter().collect()
+        self.selection()
+            .filter(|&s| self.is_drawn(s))
+            .into_iter()
+            .collect()
     }
 
     /// 動作的對象：有多選時是頂層多選，否則是選取節點。
     pub fn edit_targets(&self) -> Vec<NodeId> {
-        if self.marks.is_empty() { self.selection().into_iter().collect() } else { self.top_marks() }
+        if self.marks.is_empty() {
+            self.selection().into_iter().collect()
+        } else {
+            self.top_marks()
+        }
     }
 
     /// 切換多選；取消時連同已多選的子孫一起取消。錨點移到該節點。
@@ -308,7 +337,13 @@ impl MindMap {
 
     fn drawn_siblings(&self, n: NodeId) -> Vec<NodeId> {
         let parent = self.doc.tree().parent(n).unwrap_or(ROOT);
-        self.doc.tree().children(parent).iter().copied().filter(|&c| self.is_drawn(c)).collect()
+        self.doc
+            .tree()
+            .children(parent)
+            .iter()
+            .copied()
+            .filter(|&c| self.is_drawn(c))
+            .collect()
     }
 
     /// ↑ ↓ Home End（不按修飾鍵）。
@@ -325,17 +360,30 @@ impl MindMap {
                     None => drawn.first().copied(),
                     Some(s) => {
                         let depth = self.doc.tree().depth(s);
-                        let same: Vec<NodeId> = drawn.into_iter().filter(|&n| self.doc.tree().depth(n) == depth).collect();
+                        let same: Vec<NodeId> = drawn
+                            .into_iter()
+                            .filter(|&n| self.doc.tree().depth(n) == depth)
+                            .collect();
                         let i = same.iter().position(|&n| n == s).unwrap_or(0);
-                        let j = if key == Nav::Up { i.saturating_sub(1) } else { (i + 1).min(same.len() - 1) };
+                        let j = if key == Nav::Up {
+                            i.saturating_sub(1)
+                        } else {
+                            (i + 1).min(same.len() - 1)
+                        };
                         Some(same[j])
                     }
                 }
             }
             Nav::Home | Nav::End => {
-                let Some(s) = self.selection().filter(|&s| self.is_drawn(s)) else { return };
+                let Some(s) = self.selection().filter(|&s| self.is_drawn(s)) else {
+                    return;
+                };
                 let sibs = self.drawn_siblings(s);
-                if key == Nav::Home { sibs.first().copied() } else { sibs.last().copied() }
+                if key == Nav::Home {
+                    sibs.first().copied()
+                } else {
+                    sibs.last().copied()
+                }
             }
         };
         if let Some(t) = target {
@@ -469,11 +517,21 @@ impl MindMap {
         }
         let candidates = match sel {
             Some(s) => self.drawn_siblings(s),
-            None => self.doc.tree().children(ROOT).iter().copied().filter(|&c| self.is_drawn(c)).collect(),
+            None => self
+                .doc
+                .tree()
+                .children(ROOT)
+                .iter()
+                .copied()
+                .filter(|&c| self.is_drawn(c))
+                .collect(),
         };
         let find = |text: &str| -> Option<NodeId> {
             let n: usize = text.parse().ok()?;
-            candidates.iter().copied().find(|&c| self.doc.tree().sibling_number(c) == n)
+            candidates
+                .iter()
+                .copied()
+                .find(|&c| self.doc.tree().sibling_number(c) == n)
         };
         let buffered = self.digit.as_ref().map(|(b, _)| format!("{b}{d}"));
         let hit = buffered
@@ -517,7 +575,8 @@ impl MindMap {
     /// 待剪下是否仍有效；失效時清掉。
     pub fn cut_valid(&mut self, clipboard_text: Option<&str>) -> bool {
         let ok = self.cut.as_ref().is_some_and(|c| {
-            clipboard_text == Some(c.clip_text.as_str()) && c.nodes.iter().all(|&n| self.doc.tree().contains(n))
+            clipboard_text == Some(c.clip_text.as_str())
+                && c.nodes.iter().all(|&n| self.doc.tree().contains(n))
         });
         if !ok {
             self.cut = None;
@@ -526,7 +585,11 @@ impl MindMap {
     }
 
     pub fn in_cut_subtree(&self, n: NodeId) -> bool {
-        self.cut.as_ref().is_some_and(|c| c.nodes.iter().any(|&m| m == n || self.doc.tree().is_descendant_of(n, m)))
+        self.cut.as_ref().is_some_and(|c| {
+            c.nodes
+                .iter()
+                .any(|&m| m == n || self.doc.tree().is_descendant_of(n, m))
+        })
     }
 
     /// 貼上的位置：(父節點, 位置)。
@@ -560,12 +623,16 @@ impl MindMap {
     // ---- 拖曳插入區塊（§8.5）----
 
     fn in_moving(&self, n: NodeId, moving: &[NodeId]) -> bool {
-        moving.iter().any(|&m| m == n || self.doc.tree().is_descendant_of(n, m))
+        moving
+            .iter()
+            .any(|&m| m == n || self.doc.tree().is_descendant_of(n, m))
     }
 
     /// 目標節點旁有效的插入區塊（以目前、沒有預覽的排版算）。
     pub fn zones(&self, target: NodeId, moving: &[NodeId], copy: bool) -> Vec<Zone> {
-        let Some(b) = self.layout.box_of(target) else { return Vec::new() };
+        let Some(b) = self.layout.box_of(target) else {
+            return Vec::new();
+        };
         let tree = self.doc.tree();
         let scale = self.layout.scale;
         let h = self.layout.line_box_h * scale;
@@ -574,8 +641,18 @@ impl MindMap {
         let parent = tree.parent(target).unwrap_or(ROOT);
         let sib = tree.sibling_number(target);
         let all = [
-            Zone { kind: ZoneKind::Before, rect: Rect::new(r.x, r.y - gap - 0.75 * h, r.w, 0.75 * h), parent, position: sib - 1 },
-            Zone { kind: ZoneKind::After, rect: Rect::new(r.x, r.bottom() + gap, r.w, 0.75 * h), parent, position: sib },
+            Zone {
+                kind: ZoneKind::Before,
+                rect: Rect::new(r.x, r.y - gap - 0.75 * h, r.w, 0.75 * h),
+                parent,
+                position: sib - 1,
+            },
+            Zone {
+                kind: ZoneKind::After,
+                rect: Rect::new(r.x, r.bottom() + gap, r.w, 0.75 * h),
+                parent,
+                position: sib,
+            },
             Zone {
                 kind: ZoneKind::Child,
                 rect: Rect::new(r.right() + gap, r.center_y() - h / 2.0, h, h),
@@ -585,12 +662,24 @@ impl MindMap {
         ];
         all.into_iter()
             .filter(|z| z.parent == ROOT || !self.in_moving(z.parent, moving))
-            .filter(|z| copy || self.doc.move_target(moving, z.parent, z.position).is_some_and(|(_, _, noop)| !noop))
+            .filter(|z| {
+                copy || self
+                    .doc
+                    .move_target(moving, z.parent, z.position)
+                    .is_some_and(|(_, _, noop)| !noop)
+            })
             .collect()
     }
 
     /// 找目標節點：先黏住上一個，否則找最近而且有有效區塊的候選。
-    pub fn drop_target(&self, x: f32, y: f32, moving: &[NodeId], copy: bool, previous: Option<NodeId>) -> Option<(NodeId, Vec<Zone>)> {
+    pub fn drop_target(
+        &self,
+        x: f32,
+        y: f32,
+        moving: &[NodeId],
+        copy: bool,
+        previous: Option<NodeId>,
+    ) -> Option<(NodeId, Vec<Zone>)> {
         let candidate = |n: NodeId| copy || !self.in_moving(n, moving);
         if let Some(p) = previous.filter(|&p| self.is_drawn(p) && candidate(p)) {
             let zones = self.zones(p, moving, copy);
@@ -625,11 +714,20 @@ impl MindMap {
     // ---- 縮放 ----
 
     pub fn zoom_in_value(&self) -> f32 {
-        ZOOM_STEPS.iter().copied().find(|&z| z > self.zoom_percent + 0.01).unwrap_or(500.0)
+        ZOOM_STEPS
+            .iter()
+            .copied()
+            .find(|&z| z > self.zoom_percent + 0.01)
+            .unwrap_or(500.0)
     }
 
     pub fn zoom_out_value(&self) -> f32 {
-        ZOOM_STEPS.iter().rev().copied().find(|&z| z < self.zoom_percent - 0.01).unwrap_or(20.0)
+        ZOOM_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&z| z < self.zoom_percent - 0.01)
+            .unwrap_or(20.0)
     }
 }
 
@@ -778,10 +876,16 @@ mod tests {
     #[test]
     fn cut_is_invalidated_by_clipboard_or_edit() {
         let (mut m, [root, i1, ..]) = map();
-        m.cut = Some(PendingCut { nodes: vec![i1], clip_text: "x".into() });
+        m.cut = Some(PendingCut {
+            nodes: vec![i1],
+            clip_text: "x".into(),
+        });
         assert!(m.cut_valid(Some("x")));
         assert!(!m.cut_valid(Some("y")));
-        m.cut = Some(PendingCut { nodes: vec![i1], clip_text: "x".into() });
+        m.cut = Some(PendingCut {
+            nodes: vec![i1],
+            clip_text: "x".into(),
+        });
         let e = m.doc.insert(root, 0, "new").unwrap();
         m.on_tree_edited(&e);
         assert!(!m.cut_valid(Some("x")));
@@ -812,17 +916,31 @@ mod tests {
         let child = zones.iter().find(|z| z.kind == ZoneKind::Child).unwrap();
         assert_eq!((child.parent, child.position), (i4, 0));
         // 原地不動的區塊不出現：i2 前面、i1 後面都是 i2 自己的位置。
-        assert!(m.zones(i1, &[i2], false).iter().all(|z| z.kind != ZoneKind::After));
-        assert!(m.zones(i3, &[i2], false).iter().all(|z| z.kind != ZoneKind::Before));
+        assert!(
+            m.zones(i1, &[i2], false)
+                .iter()
+                .all(|z| z.kind != ZoneKind::After)
+        );
+        assert!(
+            m.zones(i3, &[i2], false)
+                .iter()
+                .all(|z| z.kind != ZoneKind::Before)
+        );
         // 複製模式可以原地。
         assert_eq!(m.zones(i1, &[i2], true).len(), 3);
         // 不可以拖進自己的子樹。
         let (_, zs) = m.drop_target(0.0, 0.0, &[i3], false, None).unwrap();
         assert!(zs.iter().all(|z| z.parent != i3));
         let b = m.layout.box_of(i4).unwrap().rect;
-        let (t, zs) = m.drop_target(b.right() + 5.0, b.center_y(), &[i2], false, None).unwrap();
+        let (t, zs) = m
+            .drop_target(b.right() + 5.0, b.center_y(), &[i2], false, None)
+            .unwrap();
         assert_eq!(t, i4);
-        assert!(zs.iter().any(|z| z.kind == ZoneKind::Child && z.rect.contains(b.right() + 5.0, b.center_y())));
+        assert!(
+            zs.iter().any(
+                |z| z.kind == ZoneKind::Child && z.rect.contains(b.right() + 5.0, b.center_y())
+            )
+        );
         let _ = root;
     }
 }

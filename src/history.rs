@@ -22,10 +22,24 @@ pub struct MoveRec {
 pub enum Step {
     Deselect(NodeId),
     /// 插入或移除：`items` 依位置排序。
-    Structure { parent: NodeId, items: Vec<(usize, NodeId)>, inserted: bool },
-    Rename { node: NodeId, old: String, new: String },
+    Structure {
+        parent: NodeId,
+        items: Vec<(usize, NodeId)>,
+        inserted: bool,
+    },
+    Rename {
+        node: NodeId,
+        old: String,
+        new: String,
+    },
     Move(Vec<MoveRec>),
-    Wrap { group: NodeId, parent: NodeId, index: usize, name: String, recs: Vec<MoveRec> },
+    Wrap {
+        group: NodeId,
+        parent: NodeId,
+        index: usize,
+        name: String,
+        recs: Vec<MoveRec>,
+    },
     Group(Vec<Step>),
 }
 
@@ -47,14 +61,23 @@ impl Step {
                 tree_changed: false,
                 clears_selection: !undo,
             },
-            Step::Structure { parent, items, inserted } => {
+            Step::Structure {
+                parent,
+                items,
+                inserted,
+            } => {
                 let attach = *inserted != undo;
                 let nodes: Vec<NodeId> = items.iter().map(|&(_, n)| n).collect();
                 if attach {
                     for &(pos, n) in items {
                         tree.attach_at(*parent, pos, n);
                     }
-                    Applied { focus: nodes.first().copied(), nodes, tree_changed: true, clears_selection: false }
+                    Applied {
+                        focus: nodes.first().copied(),
+                        nodes,
+                        tree_changed: true,
+                        clears_selection: false,
+                    }
                 } else {
                     for &n in &nodes {
                         tree.detach(n);
@@ -68,19 +91,40 @@ impl Step {
                     } else {
                         Some(*parent)
                     };
-                    Applied { focus, nodes, tree_changed: true, clears_selection: false }
+                    Applied {
+                        focus,
+                        nodes,
+                        tree_changed: true,
+                        clears_selection: false,
+                    }
                 }
             }
             Step::Rename { node, old, new } => {
                 tree.rename(*node, if undo { old.clone() } else { new.clone() });
-                Applied { focus: Some(*node), nodes: vec![*node], tree_changed: true, clears_selection: false }
+                Applied {
+                    focus: Some(*node),
+                    nodes: vec![*node],
+                    tree_changed: true,
+                    clears_selection: false,
+                }
             }
             Step::Move(recs) => {
                 apply_moves(tree, recs, undo);
                 let nodes: Vec<NodeId> = recs.iter().map(|r| r.node).collect();
-                Applied { focus: nodes.first().copied(), nodes, tree_changed: true, clears_selection: false }
+                Applied {
+                    focus: nodes.first().copied(),
+                    nodes,
+                    tree_changed: true,
+                    clears_selection: false,
+                }
             }
-            Step::Wrap { group, parent, index, recs, .. } => {
+            Step::Wrap {
+                group,
+                parent,
+                index,
+                recs,
+                ..
+            } => {
                 for r in recs {
                     tree.detach(r.node);
                 }
@@ -88,11 +132,21 @@ impl Step {
                 if undo {
                     tree.detach(*group);
                     apply_attach(tree, recs, true);
-                    Applied { focus: nodes.first().copied(), nodes, tree_changed: true, clears_selection: false }
+                    Applied {
+                        focus: nodes.first().copied(),
+                        nodes,
+                        tree_changed: true,
+                        clears_selection: false,
+                    }
                 } else {
                     tree.attach_at(*parent, *index, *group);
                     apply_attach(tree, recs, false);
-                    Applied { focus: Some(*group), nodes: vec![*group], tree_changed: true, clears_selection: false }
+                    Applied {
+                        focus: Some(*group),
+                        nodes: vec![*group],
+                        tree_changed: true,
+                        clears_selection: false,
+                    }
                 }
             }
             Step::Group(steps) => {
@@ -141,7 +195,10 @@ fn merge(results: Vec<Applied>) -> Applied {
         1 => changed[0].clone(),
         _ => Applied {
             focus: changed[0].focus,
-            nodes: changed.iter().flat_map(|r| r.nodes.iter().copied()).collect(),
+            nodes: changed
+                .iter()
+                .flat_map(|r| r.nodes.iter().copied())
+                .collect(),
             tree_changed: true,
             clears_selection: false,
         },

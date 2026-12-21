@@ -15,7 +15,8 @@ const MAX_SIDE: u32 = 16_384;
 const MAX_PIXELS: u64 = 120_000_000;
 /// 和畫面一樣：英數用 Consolas，其他字（中日韓等）用系統的正黑體，找不到時再由 resvg 從系統字型補。
 const LATIN_FONTS: &str = "Consolas, monospace";
-const CJK_FONTS: &str = "'Microsoft JhengHei UI', 'Microsoft JhengHei', 'Microsoft YaHei UI', sans-serif";
+const CJK_FONTS: &str =
+    "'Microsoft JhengHei UI', 'Microsoft JhengHei', 'Microsoft YaHei UI', sans-serif";
 /// Consolas 的上緣與下緣（em），用來把基線放到和 GPUI 相同的位置。
 const ASCENT: f32 = 0.92;
 const DESCENT: f32 = 0.25;
@@ -59,7 +60,11 @@ pub fn run_offsets(layout: &Layout, measure: &mut dyn FnMut(&str) -> f32) -> Run
                     font_runs(line)
                         .into_iter()
                         .map(|(_, run)| {
-                            let x = if start == 0 { 0.0 } else { measure(&line[..start]) * layout.scale };
+                            let x = if start == 0 {
+                                0.0
+                            } else {
+                                measure(&line[..start]) * layout.scale
+                            };
                             start += run.len();
                             x
                         })
@@ -78,16 +83,33 @@ pub fn render(layout: &Layout, offsets: &RunOffsets, pixel_scale: f32) -> Result
     let width = (svg_w as f32 * pixel_scale).ceil() as u32;
     let height = (svg_h as f32 * pixel_scale).ceil() as u32;
     if width > MAX_SIDE || height > MAX_SIDE || width as u64 * height as u64 > MAX_PIXELS {
-        return Err(format!("圖片太大（{width}×{height}），請縮小顯示比例或摺疊部分節點後再匯出。"));
+        return Err(format!(
+            "圖片太大（{width}×{height}），請縮小顯示比例或摺疊部分節點後再匯出。"
+        ));
     }
     let svg = to_svg(layout, offsets, svg_w, svg_h);
-    let options = usvg::Options { fontdb: fonts(), ..usvg::Options::default() };
+    let options = usvg::Options {
+        fontdb: fonts(),
+        ..usvg::Options::default()
+    };
     let tree = usvg::Tree::from_str(&svg, &options).map_err(|e| format!("無法產生圖片：{e}"))?;
     let mut pixmap = tiny_skia::Pixmap::new(width, height).ok_or("無法配置圖片記憶體。")?;
     pixmap.fill(tiny_skia::Color::WHITE);
-    resvg::render(&tree, tiny_skia::Transform::from_scale(pixel_scale, pixel_scale), &mut pixmap.as_mut());
-    let bytes = pixmap.encode_png().map_err(|e| format!("無法編碼 PNG：{e}"))?;
-    Ok(Png { bytes, pixels: pixmap, width, height, pixel_scale })
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(pixel_scale, pixel_scale),
+        &mut pixmap.as_mut(),
+    );
+    let bytes = pixmap
+        .encode_png()
+        .map_err(|e| format!("無法編碼 PNG：{e}"))?;
+    Ok(Png {
+        bytes,
+        pixels: pixmap,
+        width,
+        height,
+        pixel_scale,
+    })
 }
 
 fn hex(c: Hsla) -> String {
@@ -97,7 +119,10 @@ fn hex(c: Hsla) -> String {
 }
 
 fn escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 fn to_svg(layout: &Layout, offsets: &RunOffsets, width: u32, height: u32) -> String {
@@ -123,7 +148,12 @@ fn to_svg(layout: &Layout, offsets: &RunOffsets, width: u32, height: u32) -> Str
         );
     }
     for (i, b) in layout.boxes.iter().enumerate().filter(|(_, b)| drawn(b)) {
-        draw_box(&mut out, b, offsets.get(i).map_or(&[][..], |o| &o[..]), layout);
+        draw_box(
+            &mut out,
+            b,
+            offsets.get(i).map_or(&[][..], |o| &o[..]),
+            layout,
+        );
     }
     out.push_str("</svg>");
     out
@@ -151,7 +181,8 @@ fn draw_box(out: &mut String, b: &LBox, offsets: &[Vec<f32>], layout: &Layout) {
 
     let font_px = FONT_PX * s;
     let line_h = layout.line_height * s;
-    let baseline = |top: f32| top + (line_h - (ASCENT + DESCENT) * font_px) / 2.0 + ASCENT * font_px;
+    let baseline =
+        |top: f32| top + (line_h - (ASCENT + DESCENT) * font_px) / 2.0 + ASCENT * font_px;
     let fill = hex(black());
     let mut text = |x: f32, top: f32, t: &str, run_x: Option<&Vec<f32>>| {
         for (k, (latin, run)) in font_runs(t).into_iter().enumerate() {
@@ -205,7 +236,9 @@ fn font_runs(t: &str) -> Vec<(bool, &str)> {
 #[cfg(windows)]
 pub fn copy_to_clipboard(png: &Png) -> Result<(), String> {
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
-    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
     use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 
     const CF_DIB: u32 = 8;
@@ -238,7 +271,10 @@ pub fn copy_to_clipboard(png: &Png) -> Result<(), String> {
     unsafe { OpenClipboard(None) }.map_err(fail)?;
     let result = (|| {
         unsafe { EmptyClipboard() }?;
-        put(unsafe { RegisterClipboardFormatW(windows::core::w!("PNG")) }, &png.bytes)?;
+        put(
+            unsafe { RegisterClipboardFormatW(windows::core::w!("PNG")) },
+            &png.bytes,
+        )?;
         put(CF_DIB, &dib)
     })();
     let _ = unsafe { CloseClipboard() };
@@ -283,21 +319,45 @@ fn draw_expander(out: &mut String, e: Rect, expanded: bool, border: Hsla, s: f32
     if !expanded {
         let _ = write!(d, " M{cx} {} L{cx} {}", e.y + pad, e.bottom() - pad);
     }
-    let _ = write!(out, r#"<path d="{d}" stroke="{stroke}" stroke-width="1" fill="none"/>"#);
+    let _ = write!(
+        out,
+        r#"<path d="{d}" stroke="{stroke}" stroke-width="1" fill="none"/>"#
+    );
 }
 
 fn draw_doc_icon(out: &mut String, d: Rect, border: Hsla) {
     let fold = (d.w * 0.4).max(2.0);
     let (x, y, right, bottom) = (d.x, d.y, d.right(), d.bottom());
-    let paper = format!("M{x} {y} L{} {y} L{right} {} L{right} {bottom} L{x} {bottom} Z", right - fold, y + fold);
+    let paper = format!(
+        "M{x} {y} L{} {y} L{right} {} L{right} {bottom} L{x} {bottom} Z",
+        right - fold,
+        y + fold
+    );
     let stroke = hex(border);
-    let _ = write!(out, r#"<path d="{paper}" fill="white" stroke="{stroke}" stroke-width="1"/>"#);
-    let mut lines = format!("M{} {y} L{} {} L{right} {}", right - fold, right - fold, y + fold, y + fold);
+    let _ = write!(
+        out,
+        r#"<path d="{paper}" fill="white" stroke="{stroke}" stroke-width="1"/>"#
+    );
+    let mut lines = format!(
+        "M{} {y} L{} {} L{right} {}",
+        right - fold,
+        right - fold,
+        y + fold,
+        y + fold
+    );
     for k in [0.55, 0.78] {
         let ly = y + d.h * k;
-        let _ = write!(lines, " M{} {ly} L{} {ly}", x + d.w * 0.22, right - d.w * 0.22);
+        let _ = write!(
+            lines,
+            " M{} {ly} L{} {ly}",
+            x + d.w * 0.22,
+            right - d.w * 0.22
+        );
     }
-    let _ = write!(out, r#"<path d="{lines}" fill="none" stroke="{stroke}" stroke-width="1"/>"#);
+    let _ = write!(
+        out,
+        r#"<path d="{lines}" fill="none" stroke="{stroke}" stroke-width="1"/>"#
+    );
 }
 
 #[cfg(test)]
@@ -331,13 +391,19 @@ mod tests {
         let offsets = run_offsets(&l, &mut |t: &str| t.chars().count() as f32 * 8.0);
         assert_eq!(offsets[1][0], vec![0.0, 16.0]);
         let png = render(&l, &offsets, 2.0).unwrap();
-        assert_eq!((png.width, png.height), (l.width.ceil() as u32 * 2, l.height.ceil() as u32 * 2));
+        assert_eq!(
+            (png.width, png.height),
+            (l.width.ceil() as u32 * 2, l.height.ceil() as u32 * 2)
+        );
         assert_eq!(&png.bytes[1..4], b"PNG");
     }
 
     #[test]
     fn font_runs_split_latin_and_cjk() {
-        assert_eq!(font_runs("Logs 很長 x"), vec![(true, "Logs "), (false, "很長"), (true, " x")]);
+        assert_eq!(
+            font_runs("Logs 很長 x"),
+            vec![(true, "Logs "), (false, "很長"), (true, " x")]
+        );
         assert_eq!(font_runs("中文"), vec![(false, "中文")]);
         assert!(font_runs("").is_empty());
     }

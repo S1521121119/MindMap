@@ -28,15 +28,28 @@ pub fn build(job: &HtmlJob) -> String {
     let mut docs_html = HashMap::new();
     if let Some(dir) = &job.docs_dir {
         for id in job.tree.descendants(ROOT) {
-            let Some(uid) = job.tree.uid(id).filter(|u| job.with_docs.contains(u)) else { continue };
-            let Ok(bytes) = fs::read(docs::doc_path(dir, uid)) else { continue };
+            let Some(uid) = job.tree.uid(id).filter(|u| job.with_docs.contains(u)) else {
+                continue;
+            };
+            let Ok(bytes) = fs::read(docs::doc_path(dir, uid)) else {
+                continue;
+            };
             let text = String::from_utf8_lossy(&bytes);
             let md = text.strip_prefix('\u{feff}').unwrap_or(&text);
-            docs_html.insert(uid, markdown::to_html(md, &mut |path| load_image(dir, path)));
+            docs_html.insert(
+                uid,
+                markdown::to_html(md, &mut |path| load_image(dir, path)),
+            );
         }
     }
     let is_expanded = |n: NodeId| job.expanded.contains(&n);
-    html::write(&Page { title: &job.title, tree: &job.tree, is_expanded: &is_expanded, selected: job.selected, docs: &docs_html })
+    html::write(&Page {
+        title: &job.title,
+        tree: &job.tree,
+        is_expanded: &is_expanded,
+        selected: job.selected,
+        docs: &docs_html,
+    })
 }
 
 /// 相對於文件資料夾的圖片路徑 → data URI；不是檔案或副檔名不認得就回 None。
@@ -98,7 +111,10 @@ mod tests {
         fs::create_dir(tmp.path().join("img")).unwrap();
         fs::write(tmp.path().join("img/中 文.PNG"), [1, 2, 3]).unwrap();
         fs::write(tmp.path().join("note.txt"), "x").unwrap();
-        assert_eq!(load_image(tmp.path(), "img/%E4%B8%AD%20%E6%96%87.PNG").as_deref(), Some("data:image/png;base64,AQID"));
+        assert_eq!(
+            load_image(tmp.path(), "img/%E4%B8%AD%20%E6%96%87.PNG").as_deref(),
+            Some("data:image/png;base64,AQID")
+        );
         assert!(load_image(tmp.path(), "img/中 文.PNG?v=1").is_some());
         assert!(load_image(tmp.path(), "note.txt").is_none());
         assert!(load_image(tmp.path(), "img").is_none());
@@ -109,9 +125,16 @@ mod tests {
     fn build_reads_docs_and_skips_unreadable_ones() {
         let tmp = tempfile::tempdir().unwrap();
         let mut tree = Tree::new();
-        let (a, b) = (tree.add_path(&["甲"]).unwrap(), tree.add_path(&["乙"]).unwrap());
+        let (a, b) = (
+            tree.add_path(&["甲"]).unwrap(),
+            tree.add_path(&["乙"]).unwrap(),
+        );
         let (ua, ub) = (tree.uid(a).unwrap(), tree.uid(b).unwrap());
-        fs::write(docs::doc_path(tmp.path(), ua), "\u{feff}# 甲的文件\r\n\r\n![x](p.gif)\r\n").unwrap();
+        fs::write(
+            docs::doc_path(tmp.path(), ua),
+            "\u{feff}# 甲的文件\r\n\r\n![x](p.gif)\r\n",
+        )
+        .unwrap();
         fs::write(tmp.path().join("p.gif"), [9]).unwrap();
         let job = HtmlJob {
             title: "t".into(),

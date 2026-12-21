@@ -19,9 +19,17 @@ use crate::tree::ROOT;
 /// 應用程式內的模態視窗。
 pub enum Overlay {
     Import(Entity<TextareaState>),
-    /// 樹狀文字或表格的預覽：唯讀、可選取、可捲動。
-    Text { kind: TextExport, text: SharedString, input: Entity<TextareaState> },
-    Image { png: Arc<Png>, image: Arc<Image>, scroll: ScrollHandle },
+    /// 樹狀圖或表格的預覽：唯讀、可選取、可捲動。
+    Text {
+        kind: TextExport,
+        text: SharedString,
+        input: Entity<TextareaState>,
+    },
+    Image {
+        png: Arc<Png>,
+        image: Arc<Image>,
+        scroll: ScrollHandle,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -33,7 +41,7 @@ pub enum TextExport {
 impl TextExport {
     fn title(self) -> &'static str {
         match self {
-            TextExport::Tree => "匯出樹狀文字",
+            TextExport::Tree => "匯出樹狀圖",
             TextExport::Csv => "匯出表格",
         }
     }
@@ -53,7 +61,12 @@ impl TextExport {
 
 /// 總是顯示的捲軸（預設只在捲動時短暫出現）。
 fn always_scrollbar() -> gpui_kit::base::input::EditorScrollbarRenderer {
-    Rc::new(|context, _, _| Scrollbar::new(&context).axis(context.axis()).mode(ScrollbarMode::Always).into_any_element())
+    Rc::new(|context, _, _| {
+        Scrollbar::new(&context)
+            .axis(context.axis())
+            .mode(ScrollbarMode::Always)
+            .into_any_element()
+    })
 }
 
 pub fn is_openable(path: &Path) -> bool {
@@ -64,11 +77,17 @@ pub fn is_openable(path: &Path) -> bool {
 /// 絕對路徑，Windows 上統一成反斜線（檔案對話框不接受 `/` 的預設資料夾）。
 pub fn normalize_path(path: &Path) -> PathBuf {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    if cfg!(windows) { PathBuf::from(abs.to_string_lossy().replace('/', "\\")) } else { abs }
+    if cfg!(windows) {
+        PathBuf::from(abs.to_string_lossy().replace('/', "\\"))
+    } else {
+        abs
+    }
 }
 
 fn file_name(path: &Path) -> String {
-    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 type Then = Box<dyn FnOnce(&mut MapView, &mut Window, &mut Context<MapView>)>;
@@ -89,8 +108,14 @@ impl MapView {
         }
         let then: Then = Box::new(then);
         let message = format!("是否要儲存「{}」的變更？", self.map.doc.display_name);
-        self.ask(PromptLevel::Warning, "MindMap", &message, &["是", "否", "取消"], window, cx, move |this, answer, window, cx| {
-            match answer {
+        self.ask(
+            PromptLevel::Warning,
+            "MindMap",
+            &message,
+            &["是", "否", "取消"],
+            window,
+            cx,
+            move |this, answer, window, cx| match answer {
                 0 => this.save(false, window, cx, move |this, saved, window, cx| {
                     if saved {
                         then(this, window, cx);
@@ -98,12 +123,17 @@ impl MapView {
                 }),
                 1 => then(this, window, cx),
                 _ => {}
-            }
-        });
+            },
+        );
     }
 
     /// 換上新的文件（§10.5「載入樹」）。
-    pub(super) fn load_document(&mut self, doc: Document, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn load_document(
+        &mut self,
+        doc: Document,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.edit = None;
         self.gesture = super::Gesture::None;
         self.map.replace_document(doc);
@@ -119,13 +149,21 @@ impl MapView {
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
             Err(e) => {
-                let is_csv = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv"));
-                let msg = if is_csv { format!("CSV 讀取失敗：{e}") } else { e.to_string() };
+                let is_csv = path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("csv"));
+                let msg = if is_csv {
+                    format!("CSV 讀取失敗：{e}")
+                } else {
+                    e.to_string()
+                };
                 self.alert("開啟", &msg, window, cx, |_, _, _| {});
                 return;
             }
         };
-        let is_csv = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv"));
+        let is_csv = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("csv"));
         let (doc, warnings) = if is_csv {
             let text = csv::decode(&bytes);
             let mut warnings = Warnings::default();
@@ -134,10 +172,16 @@ impl MapView {
             }
             let (tree, w) = csv::parse(&text, !text.trim().is_empty());
             warnings.extend(w);
-            (Document::from_tree(tree, None, file_name(path), Some(path.to_path_buf())), warnings)
+            (
+                Document::from_tree(tree, None, file_name(path), Some(path.to_path_buf())),
+                warnings,
+            )
         } else {
             match native::read(&String::from_utf8_lossy(&bytes)) {
-                Ok((tree, w)) => (Document::from_tree(tree, Some(path.to_path_buf()), file_name(path), None), w),
+                Ok((tree, w)) => (
+                    Document::from_tree(tree, Some(path.to_path_buf()), file_name(path), None),
+                    w,
+                ),
                 Err(msg) => {
                     self.alert("開啟", &msg, window, cx, |_, _, _| {});
                     return;
@@ -163,7 +207,8 @@ impl MapView {
                     .await
                     .map(|h| h.path().to_path_buf());
                 if let Some(path) = picked {
-                    let _ = this.update_in(cx, |this, window, cx| this.load_path(&path, window, cx));
+                    let _ =
+                        this.update_in(cx, |this, window, cx| this.load_path(&path, window, cx));
                 }
             })
             .detach();
@@ -180,7 +225,9 @@ impl MapView {
         } else {
             None
         };
-        let stem = stem.unwrap_or_else(|| format!("MindMap_{}", chrono::Local::now().format("%Y-%m-%d_%H%M%S")));
+        let stem = stem.unwrap_or_else(|| {
+            format!("MindMap_{}", chrono::Local::now().format("%Y-%m-%d_%H%M%S"))
+        });
         let dir = doc
             .file_path
             .as_deref()
@@ -207,7 +254,10 @@ impl MapView {
         let then: SaveThen = Box::new(then);
         let (name, dir) = self.default_target("mindmap");
         cx.spawn_in(window, async move |this, cx| {
-            let mut dialog = rfd::AsyncFileDialog::new().set_title("另存新檔").add_filter("MindMap", &["mindmap"]).set_file_name(name);
+            let mut dialog = rfd::AsyncFileDialog::new()
+                .set_title("另存新檔")
+                .add_filter("MindMap", &["mindmap"])
+                .set_file_name(name);
             if let Some(d) = dir {
                 dialog = dialog.set_directory(d);
             }
@@ -271,7 +321,9 @@ impl MapView {
     }
 
     fn do_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Overlay::Import(input)) = &self.overlay else { return };
+        let Some(Overlay::Import(input)) = &self.overlay else {
+            return;
+        };
         let text = input.read(cx).value().to_string();
         let (tree, warnings) = csv::parse(&text, false);
         if tree.is_empty() {
@@ -289,11 +341,19 @@ impl MapView {
             finish(self, window, cx);
         } else {
             let msg = format!("{}\n\n仍要匯入嗎？", warnings.joined());
-            self.ask(PromptLevel::Warning, "匯入 CSV", &msg, &["確定", "取消"], window, cx, move |this, answer, window, cx| {
-                if answer == 0 {
-                    finish(this, window, cx);
-                }
-            });
+            self.ask(
+                PromptLevel::Warning,
+                "匯入 CSV",
+                &msg,
+                &["確定", "取消"],
+                window,
+                cx,
+                move |this, answer, window, cx| {
+                    if answer == 0 {
+                        finish(this, window, cx);
+                    }
+                },
+            );
         }
     }
 
@@ -313,7 +373,13 @@ impl MapView {
         self.open_text_preview(TextExport::Tree, text, window, cx);
     }
 
-    fn open_text_preview(&mut self, kind: TextExport, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_text_preview(
+        &mut self,
+        kind: TextExport,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // 預覽用 LF 顯示；儲存與複製用原本的 CRLF。
         let shown = text.replace("\r\n", "\n");
         let input = cx.new(|cx| {
@@ -325,11 +391,21 @@ impl MapView {
             state
         });
         input.update(cx, |s, cx| s.focus(window, cx));
-        self.overlay = Some(Overlay::Text { kind, text: text.into(), input });
+        self.overlay = Some(Overlay::Text {
+            kind,
+            text: text.into(),
+            input,
+        });
         cx.notify();
     }
 
-    fn save_text(&mut self, kind: TextExport, text: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_text(
+        &mut self,
+        kind: TextExport,
+        text: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (name, dir) = self.default_target(kind.ext());
         let (filter_name, filter_ext) = kind.filter();
         cx.spawn_in(window, async move |this, cx| {
@@ -345,7 +421,9 @@ impl MapView {
                 let mut bytes = vec![0xEF, 0xBB, 0xBF];
                 bytes.extend_from_slice(text.as_bytes());
                 if let Err(msg) = docs::write_atomic(&path, &bytes) {
-                    let _ = this.update_in(cx, |this, window, cx| this.alert(kind.title(), &msg, window, cx, |_, _, _| {}));
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.alert(kind.title(), &msg, window, cx, |_, _, _| {})
+                    });
                 }
             }
         })
@@ -353,20 +431,34 @@ impl MapView {
     }
 
     /// 在背景畫出整張圖，畫好後 `preview` 為 true 時開預覽，否則直接開另存對話框。
-    pub(super) fn export_image(&mut self, preview: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn export_image(
+        &mut self,
+        preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.commit_edit(false, window, cx);
         self.relayout(window);
         let layout = (*self.map.layout).clone();
-        let title = if preview { "匯出圖片" } else { "另存圖片" };
+        let title = if preview {
+            "匯出圖片"
+        } else {
+            "另存圖片"
+        };
         let pixel_scale = window.scale_factor();
         let offsets = image::run_offsets(&layout, &mut |s: &str| Self::text_width(window, s));
-        let task = cx.background_spawn(async move { image::render(&layout, &offsets, pixel_scale) });
+        let task =
+            cx.background_spawn(async move { image::render(&layout, &offsets, pixel_scale) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(png) if preview => {
                     let image = Arc::new(Image::from_bytes(ImageFormat::Png, png.bytes.clone()));
-                    this.overlay = Some(Overlay::Image { png: Arc::new(png), image, scroll: ScrollHandle::new() });
+                    this.overlay = Some(Overlay::Image {
+                        png: Arc::new(png),
+                        image,
+                        scroll: ScrollHandle::new(),
+                    });
                     cx.notify();
                 }
                 Ok(png) => this.save_png(Arc::new(png), title, window, cx),
@@ -376,7 +468,13 @@ impl MapView {
         .detach();
     }
 
-    fn save_png(&mut self, png: Arc<Png>, title: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_png(
+        &mut self,
+        png: Arc<Png>,
+        title: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.save_bytes(title, "PNG", &["png"], png.bytes.clone(), window, cx);
     }
 
@@ -392,15 +490,23 @@ impl MapView {
             "匯出網頁會把節點文件裡的 mermaid 圖轉成圖片，遇到無法處理的圖時程式可能會直接結束。\n\n是否要先儲存「{}」的變更？",
             self.map.doc.display_name
         );
-        self.ask(PromptLevel::Warning, "匯出網頁", &message, &["是", "否", "取消"], window, cx, |this, answer, window, cx| match answer {
-            0 => this.save(false, window, cx, |this, saved, window, cx| {
-                if saved {
-                    this.start_html_export(window, cx);
-                }
-            }),
-            1 => this.start_html_export(window, cx),
-            _ => {}
-        });
+        self.ask(
+            PromptLevel::Warning,
+            "匯出網頁",
+            &message,
+            &["是", "否", "取消"],
+            window,
+            cx,
+            |this, answer, window, cx| match answer {
+                0 => this.save(false, window, cx, |this, saved, window, cx| {
+                    if saved {
+                        this.start_html_export(window, cx);
+                    }
+                }),
+                1 => this.start_html_export(window, cx),
+                _ => {}
+            },
+        );
     }
 
     /// 在背景把整棵樹（含節點文件）轉成單一網頁檔，轉好再開另存對話框。
@@ -408,29 +514,65 @@ impl MapView {
         const TITLE: &str = "匯出網頁";
         let map = &self.map;
         let tree = map.doc.tree().clone();
-        let expanded = tree.descendants(ROOT).into_iter().filter(|&n| map.is_expanded(n)).collect();
-        let title = Path::new(&self.default_target("html").0).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let job = HtmlJob { title, tree, expanded, selected: map.selection(), docs_dir: self.docs_dir(), with_docs: map.docs.clone() };
+        let expanded = tree
+            .descendants(ROOT)
+            .into_iter()
+            .filter(|&n| map.is_expanded(n))
+            .collect();
+        let title = Path::new(&self.default_target("html").0)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let job = HtmlJob {
+            title,
+            tree,
+            expanded,
+            selected: map.selection(),
+            docs_dir: self.docs_dir(),
+            with_docs: map.docs.clone(),
+        };
         let task = cx.background_spawn(async move { html_export::build(&job) });
         cx.spawn_in(window, async move |this, cx| {
             let html = task.await;
-            let _ = this.update_in(cx, |this, window, cx| this.save_bytes(TITLE, "網頁", &["html", "htm"], html.into_bytes(), window, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.save_bytes(
+                    TITLE,
+                    "網頁",
+                    &["html", "htm"],
+                    html.into_bytes(),
+                    window,
+                    cx,
+                )
+            });
         })
         .detach();
     }
 
     /// 另存對話框（預設檔名與資料夾見 §10.5），寫入失敗跳警告。
-    fn save_bytes(&mut self, title: &'static str, filter: &'static str, exts: &'static [&'static str], bytes: Vec<u8>, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_bytes(
+        &mut self,
+        title: &'static str,
+        filter: &'static str,
+        exts: &'static [&'static str],
+        bytes: Vec<u8>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (name, dir) = self.default_target(exts[0]);
         cx.spawn_in(window, async move |this, cx| {
-            let mut dialog = rfd::AsyncFileDialog::new().set_title(title).add_filter(filter, exts).set_file_name(name);
+            let mut dialog = rfd::AsyncFileDialog::new()
+                .set_title(title)
+                .add_filter(filter, exts)
+                .set_file_name(name);
             if let Some(d) = dir {
                 dialog = dialog.set_directory(d);
             }
             if let Some(path) = dialog.save_file().await.map(|h| h.path().to_path_buf())
                 && let Err(msg) = docs::write_atomic(&path, &bytes)
             {
-                let _ = this.update_in(cx, |this, window, cx| this.alert(title, &msg, window, cx, |_, _, _| {}));
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.alert(title, &msg, window, cx, |_, _, _| {})
+                });
             }
         })
         .detach();
@@ -502,10 +644,16 @@ impl MapView {
                         .into_any_element(),
                     vec![
                         button("text-copy", "複製")
-                            .on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_text.to_string()))))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_text.to_string(),
+                                ))
+                            }))
                             .into_any_element(),
                         button("text-save", "儲存...")
-                            .on_click(cx.listener(move |this, _, window, cx| this.save_text(kind, save_text.clone(), window, cx)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.save_text(kind, save_text.clone(), window, cx)
+                            }))
                             .into_any_element(),
                         close(cx),
                     ],
@@ -528,7 +676,12 @@ impl MapView {
                                 .size_full()
                                 .overflow_scroll()
                                 .track_scroll(scroll)
-                                .child(img(image.clone()).flex_none().w(px(png.width as f32 / png.pixel_scale)).h(px(png.height as f32 / png.pixel_scale))),
+                                .child(
+                                    img(image.clone())
+                                        .flex_none()
+                                        .w(px(png.width as f32 / png.pixel_scale))
+                                        .h(px(png.height as f32 / png.pixel_scale)),
+                                ),
                         )
                         .child(Scrollbar::new(scroll).mode(ScrollbarMode::Always))
                         .into_any_element(),
@@ -541,7 +694,9 @@ impl MapView {
                             }))
                             .into_any_element(),
                         button("image-save", "儲存...")
-                            .on_click(cx.listener(move |this, _, window, cx| this.save_png(save_png.clone(), "匯出圖片", window, cx)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.save_png(save_png.clone(), "匯出圖片", window, cx)
+                            }))
                             .into_any_element(),
                         close(cx),
                     ],
@@ -571,13 +726,24 @@ impl MapView {
                         .shadow_lg()
                         .child(div().text_size(px(14.)).child(title.to_string()))
                         .child(body)
-                        .child(div().flex().flex_row().justify_end().gap(px(8.)).children(buttons)),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_end()
+                                .gap(px(8.))
+                                .children(buttons),
+                        ),
                 )
                 .into_any_element(),
         )
     }
 
-    pub(super) fn close_overlay_on_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn close_overlay_on_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.overlay.take().is_some() {
             window.focus(&self.focus, cx);
             cx.notify();

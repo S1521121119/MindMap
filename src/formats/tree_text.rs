@@ -1,4 +1,4 @@
-//! 樹狀文字（§5.3）：`├─`、`└─`，每行 CRLF。
+//! 樹狀圖（§5.3）：`├─`、`└─`，每行 CRLF。
 
 use crate::tree::{NodeId, ROOT, Tree};
 

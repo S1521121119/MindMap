@@ -25,7 +25,13 @@ pub const ACCENT: (u8, u8, u8) = (0, 120, 215);
 const GHOST_OPACITY: f32 = 0.45;
 
 pub fn color(c: (u8, u8, u8)) -> Hsla {
-    Rgba { r: c.0 as f32 / 255.0, g: c.1 as f32 / 255.0, b: c.2 as f32 / 255.0, a: 1.0 }.into()
+    Rgba {
+        r: c.0 as f32 / 255.0,
+        g: c.1 as f32 / 255.0,
+        b: c.2 as f32 / 255.0,
+        a: 1.0,
+    }
+    .into()
 }
 
 pub fn color_a(c: (u8, u8, u8), alpha: f32) -> Hsla {
@@ -39,15 +45,27 @@ pub fn color_a(c: (u8, u8, u8), alpha: f32) -> Hsla {
 fn toward_white(c: Hsla, t: f32) -> Hsla {
     let rgba: Rgba = c.into();
     let mix = |v: f32| v + (1.0 - v) * t;
-    Rgba { r: mix(rgba.r), g: mix(rgba.g), b: mix(rgba.b), a: 1.0 }.into()
+    Rgba {
+        r: mix(rgba.r),
+        g: mix(rgba.g),
+        b: mix(rgba.b),
+        a: 1.0,
+    }
+    .into()
 }
 
 pub(super) fn border_of(fill: Hsla) -> Hsla {
-    Hsla { l: fill.l * 0.5, ..fill }
+    Hsla {
+        l: fill.l * 0.5,
+        ..fill
+    }
 }
 
 pub fn bounds_of(r: Rect, origin: Point<Pixels>) -> Bounds<Pixels> {
-    Bounds::new(point(origin.x + px(r.x), origin.y + px(r.y)), size(px(r.w), px(r.h)))
+    Bounds::new(
+        point(origin.x + px(r.x), origin.y + px(r.y)),
+        size(px(r.w), px(r.h)),
+    )
 }
 
 /// 四邊對齊裝置像素：GPUI 各自取整位置與大小，小數座標在 150% 等縮放下會讓框線上下或左右差一個像素。
@@ -55,14 +73,20 @@ fn snap(b: Bounds<Pixels>, window: &Window) -> Bounds<Pixels> {
     let sf = window.scale_factor();
     let edge = |v: Pixels| px((f32::from(v) * sf).round() / sf);
     let (x0, y0) = (edge(b.origin.x), edge(b.origin.y));
-    let (x1, y1) = (edge(b.origin.x + b.size.width), edge(b.origin.y + b.size.height));
+    let (x1, y1) = (
+        edge(b.origin.x + b.size.width),
+        edge(b.origin.y + b.size.height),
+    );
     Bounds::new(point(x0, y0), size(x1 - x0, y1 - y0))
 }
 
 /// 把 `b` 往外擴 `d` 個邏輯像素，再對齊裝置像素。
 fn snap_inflate(b: Bounds<Pixels>, d: f32, window: &Window) -> Bounds<Pixels> {
     let b = snap(b, window);
-    Bounds::new(point(b.origin.x - px(d), b.origin.y - px(d)), size(b.size.width + px(2.0 * d), b.size.height + px(2.0 * d)))
+    Bounds::new(
+        point(b.origin.x - px(d), b.origin.y - px(d)),
+        size(b.size.width + px(2.0 * d), b.size.height + px(2.0 * d)),
+    )
 }
 
 pub fn shape(text: &str, font_px: f32, color: Hsla, window: &Window) -> ShapedLine {
@@ -74,7 +98,12 @@ pub fn shape(text: &str, font_px: f32, color: Hsla, window: &Window) -> ShapedLi
         underline: None,
         strikethrough: None,
     };
-    window.text_system().shape_line(SharedString::from(text.to_string()), px(font_px), &[run], None)
+    window.text_system().shape_line(
+        SharedString::from(text.to_string()),
+        px(font_px),
+        &[run],
+        None,
+    )
 }
 
 pub struct PaintInput<'a> {
@@ -107,10 +136,18 @@ pub fn paint(input: &PaintInput, window: &mut Window, cx: &mut App) {
                 continue;
             }
             let parent = &layout.boxes[p];
-            let line = if pass_translucent { toward_white(black(), 1.0 - GHOST_OPACITY) } else { black() };
+            let line = if pass_translucent {
+                toward_white(black(), 1.0 - GHOST_OPACITY)
+            } else {
+                black()
+            };
             paint_edge(parent.rect, child.rect, o, 1.2 * s.max(0.5), line, window);
         }
-        for b in layout.boxes.iter().filter(|b| b.translucent() == pass_translucent) {
+        for b in layout
+            .boxes
+            .iter()
+            .filter(|b| b.translucent() == pass_translucent)
+        {
             paint_box(b, layout, o, window, cx);
         }
     }
@@ -121,7 +158,14 @@ pub fn paint(input: &PaintInput, window: &mut Window, cx: &mut App) {
                 let bounds = snap(bounds_of(b.rect, o), window);
                 window.paint_quad(fill(bounds, color_a(ACCENT, 80.0 / 255.0)));
                 let outer = snap_inflate(bounds_of(b.rect, o), 2.0, window);
-                window.paint_quad(quad(outer, px(0.), transparent_black(), px(2.), color(ACCENT), BorderStyle::Solid));
+                window.paint_quad(quad(
+                    outer,
+                    px(0.),
+                    transparent_black(),
+                    px(2.),
+                    color(ACCENT),
+                    BorderStyle::Solid,
+                ));
             }
         }
     }
@@ -132,12 +176,26 @@ pub fn paint(input: &PaintInput, window: &mut Window, cx: &mut App) {
         let sf = window.scale_factor();
         let d = ((1.5 / 2.0 * s + 1.0 + 2.0) * sf).round() / sf;
         let r = snap_inflate(bounds_of(b.rect, o), d, window);
-        window.paint_quad(quad(r, px(0.), transparent_black(), px(2.), color((255, 0, 0)), BorderStyle::Solid));
+        window.paint_quad(quad(
+            r,
+            px(0.),
+            transparent_black(),
+            px(2.),
+            color((255, 0, 0)),
+            BorderStyle::Solid,
+        ));
     }
 
     if let Some(m) = input.marquee {
         let r = bounds_of(m, o);
-        window.paint_quad(quad(r, px(0.), color_a(ACCENT, 40.0 / 255.0), px(1.), color(ACCENT), BorderStyle::Solid));
+        window.paint_quad(quad(
+            r,
+            px(0.),
+            color_a(ACCENT, 40.0 / 255.0),
+            px(1.),
+            color(ACCENT),
+            BorderStyle::Solid,
+        ));
     }
 
     if let Some(d) = &input.drop {
@@ -164,7 +222,12 @@ fn paint_box(b: &LBox, layout: &Layout, o: Point<Pixels>, window: &mut Window, c
     let (mut bg, mut border, mut text, style) = match b.kind {
         BoxKind::Normal | BoxKind::Ghost => (base, border_of(base), black(), BorderStyle::Solid),
         BoxKind::Placeholder => (white(), border_of(base), black(), BorderStyle::Dashed),
-        BoxKind::Leaving => (toward_white(base, 0.6), color(DIMMED), color(DIMMED), BorderStyle::Dashed),
+        BoxKind::Leaving => (
+            toward_white(base, 0.6),
+            color(DIMMED),
+            color(DIMMED),
+            BorderStyle::Dashed,
+        ),
     };
     if b.translucent() {
         let t = 1.0 - GHOST_OPACITY;
@@ -174,17 +237,38 @@ fn paint_box(b: &LBox, layout: &Layout, o: Point<Pixels>, window: &mut Window, c
     }
     let bounds = snap(bounds_of(b.rect, o), window);
     let radius = if b.rounded { px(6.0 * s) } else { px(0.) };
-    window.paint_quad(quad(bounds, radius, bg, px(1.5 * s.max(0.5)), border, style));
+    window.paint_quad(quad(
+        bounds,
+        radius,
+        bg,
+        px(1.5 * s.max(0.5)),
+        border,
+        style,
+    ));
 
     let font_px = FONT_PX * s;
     let line_h = px(layout.line_height * s);
     if let Some(num) = &b.number {
         let line = shape(num, font_px, text, window);
-        let _ = line.paint(point(o.x + px(b.number_x), o.y + px(b.line_top(0, layout))), line_h, TextAlign::Left, None, window, cx);
+        let _ = line.paint(
+            point(o.x + px(b.number_x), o.y + px(b.line_top(0, layout))),
+            line_h,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
     }
     for (i, l) in b.lines.iter().enumerate() {
         let line = shape(l, font_px, text, window);
-        let _ = line.paint(point(o.x + px(b.name_x), o.y + px(b.line_top(i, layout))), line_h, TextAlign::Left, None, window, cx);
+        let _ = line.paint(
+            point(o.x + px(b.name_x), o.y + px(b.line_top(i, layout))),
+            line_h,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
     }
 
     if let Some(e) = b.expander {
@@ -242,7 +326,10 @@ fn paint_box(b: &LBox, layout: &Layout, o: Point<Pixels>, window: &mut Window, c
         let r = b.rect;
         let mut x = PathBuilder::stroke(px(1.8));
         x.move_to(point(o.x + px(r.x + inset), o.y + px(r.y + inset)));
-        x.line_to(point(o.x + px(r.right() - inset), o.y + px(r.bottom() - inset)));
+        x.line_to(point(
+            o.x + px(r.right() - inset),
+            o.y + px(r.bottom() - inset),
+        ));
         x.move_to(point(o.x + px(r.right() - inset), o.y + px(r.y + inset)));
         x.line_to(point(o.x + px(r.x + inset), o.y + px(r.bottom() - inset)));
         if let Ok(p) = x.build() {
@@ -280,8 +367,19 @@ fn paint_drop(d: &DropPaint, window: &mut Window) {
         }
         let c = point(z.rect.x + z.rect.w / 2.0, z.rect.y + z.rect.h / 2.0);
         let circle = Rect::new(c.x - dia / 2.0, c.y - dia / 2.0, dia, dia);
-        let (fill_c, plus) = if active { (color(ACCENT), white()) } else { (white(), color_a(ACCENT, 0.7)) };
-        window.paint_quad(quad(bounds_of(circle, o), px(dia / 2.0), fill_c, px(1.), color_a(ACCENT, 0.8), BorderStyle::Solid));
+        let (fill_c, plus) = if active {
+            (color(ACCENT), white())
+        } else {
+            (white(), color_a(ACCENT, 0.7))
+        };
+        window.paint_quad(quad(
+            bounds_of(circle, o),
+            px(dia / 2.0),
+            fill_c,
+            px(1.),
+            color_a(ACCENT, 0.8),
+            BorderStyle::Solid,
+        ));
         let arm = dia * 0.28;
         let mut p = PathBuilder::stroke(px(1.5));
         p.move_to(point(o.x + px(c.x - arm), o.y + px(c.y)));
