@@ -54,6 +54,8 @@ pub enum Cmd {
     ToggleChildCount,
     /// 檢視 > 待辦 > Show All：三種狀態都顯示。
     ShowAllTasks,
+    /// 檢視 > 待辦 > Clear All：三種狀態都不顯示。
+    HideAllTasks,
     /// 檢視 > 待辦：切換某個狀態的 TaskNode 要不要顯示。
     ToggleTaskFilter(TaskState),
     ZoomIn,
@@ -228,12 +230,13 @@ fn recent_menu() -> Entry {
     sub("最近開啟的檔案(&R)", entries)
 }
 
-/// 檢視 > 待辦：Show All 是指令（本身不打勾），三個 Show 預設打勾、可以全部取消。
+/// 檢視 > 待辦：Show All／Clear All 是指令（本身不打勾），三個 Show 預設打勾、可以全部取消。
 fn task_menu(f: crate::layout::TaskFilter) -> Entry {
     sub(
         "待辦(&D)",
         vec![
             item("Show &All", "", true, Cmd::ShowAllTasks),
+            item("&Clear All", "", true, Cmd::HideAllTasks),
             Entry::Sep,
             check(
                 "Show &To Do",

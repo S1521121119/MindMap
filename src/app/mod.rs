@@ -894,12 +894,19 @@ impl MapView {
                 self.relayout(window);
                 cx.notify();
             }
-            Cmd::ShowAllTasks | Cmd::ToggleTaskFilter(_) => {
+            Cmd::ShowAllTasks | Cmd::HideAllTasks | Cmd::ToggleTaskFilter(_) => {
                 let f = &mut self.map.task_filter;
                 match cmd {
                     Cmd::ToggleTaskFilter(TaskState::ToDo) => f.todo = !f.todo,
                     Cmd::ToggleTaskFilter(TaskState::OnGoing) => f.ongoing = !f.ongoing,
                     Cmd::ToggleTaskFilter(TaskState::Done) => f.done = !f.done,
+                    Cmd::HideAllTasks => {
+                        *f = crate::layout::TaskFilter {
+                            todo: false,
+                            ongoing: false,
+                            done: false,
+                        }
+                    }
                     _ => *f = Default::default(),
                 }
                 self.map.reset_digits();
