@@ -434,6 +434,15 @@ impl MindMap {
             .collect()
     }
 
+    /// 畫在圖上、和 `n` 同一層（深度相同）的節點，由上往下；可以跨父節點。
+    fn drawn_same_level(&self, n: NodeId) -> Vec<NodeId> {
+        let tree = self.doc.tree();
+        let depth = tree.depth(n);
+        let mut drawn = self.layout.drawn_nodes();
+        drawn.retain(|&m| tree.depth(m) == depth);
+        drawn
+    }
+
     /// ↑ ↓ Home End（不按修飾鍵）。
     pub fn nav(&mut self, key: Nav) {
         self.marks.clear();
@@ -443,15 +452,10 @@ impl MindMap {
                 if self.reselect_last() {
                     return;
                 }
-                let drawn = self.layout.drawn_nodes();
                 match self.selection().filter(|&s| self.is_drawn(s)) {
-                    None => drawn.first().copied(),
+                    None => self.layout.drawn_nodes().first().copied(),
                     Some(s) => {
-                        let depth = self.doc.tree().depth(s);
-                        let same: Vec<NodeId> = drawn
-                            .into_iter()
-                            .filter(|&n| self.doc.tree().depth(n) == depth)
-                            .collect();
+                        let same = self.drawn_same_level(s);
                         let i = same.iter().position(|&n| n == s).unwrap_or(0);
                         let j = if key == Nav::Up {
                             i.saturating_sub(1)
@@ -481,44 +485,59 @@ impl MindMap {
     }
 
     /// 鍵盤多選：Shift、Ctrl、Ctrl+Shift 加 ↑↓ Home End。
+    /// ↑↓ 在同一層移動（可以跨父節點），Home End 只在兄弟之間。
     pub fn nav_mark(&mut self, key: Nav, ctrl: bool, shift: bool) {
         let Some(s) = self.selection().filter(|&s| self.is_drawn(s)) else {
             self.nav(key);
             return;
         };
         self.digit = None;
-        let sibs = self.drawn_siblings(s);
-        let i = sibs.iter().position(|&n| n == s).unwrap_or(0);
+        let line = match key {
+            Nav::Up | Nav::Down => self.drawn_same_level(s),
+            Nav::Home | Nav::End => self.drawn_siblings(s),
+        };
+        let i = line.iter().position(|&n| n == s).unwrap_or(0);
         let j = match key {
             Nav::Up => i.saturating_sub(1),
-            Nav::Down => (i + 1).min(sibs.len() - 1),
+            Nav::Down => (i + 1).min(line.len() - 1),
             Nav::Home => 0,
-            Nav::End => sibs.len() - 1,
+            Nav::End => line.len() - 1,
         };
-        let target = sibs[j];
+        let target = line[j];
         let seed = self.seed_marks();
-        let start = self
-            .anchor
-            .filter(|a| sibs.contains(a))
-            .or(Some(s).filter(|s| sibs.contains(s)))
-            .unwrap_or(target);
-        let a = sibs.iter().position(|&n| n == start).unwrap_or(j);
-        let range: Vec<NodeId> = sibs[a.min(j)..=a.max(j)].to_vec();
-        match (ctrl, shift) {
-            (false, true) => self.marks = range.into_iter().collect(),
-            (true, true) => self.marks = seed.into_iter().chain(range).collect(),
-            _ => {
-                if self.marks.is_empty() {
-                    self.marks = seed.into_iter().collect();
-                }
-            }
+        if shift {
+            // 錨點不在這一列時（例如 Ctrl+←→ 換過層）從選取節點重新開始，並記住它，
+            // 連續按 Shift+↑↓ 才會一直延伸。
+            let a = self
+                .anchor
+                .and_then(|a| line.iter().position(|&n| n == a))
+                .unwrap_or(i);
+            self.anchor = Some(line[a]);
+            let range = line[a.min(j)..=a.max(j)].iter().copied();
+            self.marks = if ctrl {
+                seed.into_iter().chain(range).collect()
+            } else {
+                range.collect()
+            };
+        } else if self.marks.is_empty() {
+            self.marks = seed.into_iter().collect();
         }
         self.select(Some(target));
     }
 
-    /// ← 退回父層。
-    pub fn nav_left(&mut self) {
-        self.marks.clear();
+    /// ←→ 移動前處理多選：按住 Ctrl 而且選取畫在圖上時保留多選（沒有就設成 SeedMarks），
+    /// 否則清除。
+    fn prepare_marks(&mut self, ctrl: bool) {
+        if !ctrl || !self.selection().is_some_and(|s| self.is_drawn(s)) {
+            self.marks.clear();
+        } else if self.marks.is_empty() {
+            self.marks = self.seed_marks().into_iter().collect();
+        }
+    }
+
+    /// ← 退回父層。`ctrl`：只移動選取，保留多選與錨點。
+    pub fn nav_left(&mut self, ctrl: bool) {
+        self.prepare_marks(ctrl);
         self.digit = None;
         if self.reselect_last() {
             return;
@@ -526,15 +545,18 @@ impl MindMap {
         if let Some(s) = self.selection() {
             let p = self.doc.tree().parent(s).unwrap_or(ROOT);
             if p != ROOT {
-                self.anchor = Some(p);
+                if !ctrl {
+                    self.anchor = Some(p);
+                }
                 self.select(Some(p));
             }
         }
     }
 
-    /// → 前進：沿路徑記憶回到上次的子節點。回傳 true 表示需要先重新排版再呼叫一次（展開了節點）。
-    pub fn nav_right(&mut self) -> bool {
-        self.marks.clear();
+    /// → 前進：沿路徑記憶回到上次的子節點。回傳 true 表示展開了節點，
+    /// 需要先重新排版再呼叫 `forward_from`。`ctrl`：只移動選取，保留多選與錨點。
+    pub fn nav_right(&mut self, ctrl: bool) -> bool {
+        self.prepare_marks(ctrl);
         self.digit = None;
         if self.reselect_last() {
             return false;
@@ -550,12 +572,12 @@ impl MindMap {
             self.expanded.insert(s);
             return true;
         }
-        self.forward_from(s);
+        self.forward_from(s, ctrl);
         false
     }
 
     /// 展開後的第二段：沒有子節點畫在圖上就停；否則依路徑記憶前進。
-    pub fn forward_from(&mut self, s: NodeId) {
+    pub fn forward_from(&mut self, s: NodeId, ctrl: bool) {
         let kids: Vec<NodeId> = self.doc.tree().children(s).to_vec();
         let drawn: Vec<NodeId> = kids.iter().copied().filter(|&c| self.is_drawn(c)).collect();
         if drawn.is_empty() {
@@ -563,7 +585,9 @@ impl MindMap {
         }
         let next = self.doc.last_child_of(s).unwrap_or(kids[0]);
         let next = if self.is_drawn(next) { next } else { drawn[0] };
-        self.anchor = Some(next);
+        if !ctrl {
+            self.anchor = Some(next);
+        }
         self.select(Some(next));
     }
 
@@ -900,13 +924,13 @@ mod tests {
     fn left_then_right_returns_to_last_child() {
         let (mut m, [root, _, _, i3, _, i5]) = map();
         m.select(Some(i5));
-        m.nav_left();
+        m.nav_left(false);
         assert_eq!(m.selection(), Some(i3));
-        m.nav_left();
+        m.nav_left(false);
         assert_eq!(m.selection(), Some(root));
-        assert!(!m.nav_right());
+        assert!(!m.nav_right(false));
         assert_eq!(m.selection(), Some(i3));
-        m.nav_right();
+        m.nav_right(false);
         assert_eq!(m.selection(), Some(i5));
     }
 
@@ -916,9 +940,9 @@ mod tests {
         m.set_expanded(i3, false);
         relayout(&mut m);
         m.select(Some(i3));
-        assert!(m.nav_right());
+        assert!(m.nav_right(false));
         relayout(&mut m);
-        m.forward_from(i3);
+        m.forward_from(i3, false);
         assert_eq!(m.selection(), Some(i4));
     }
 
@@ -973,6 +997,70 @@ mod tests {
         assert_eq!(m.marks(), [i1, i2, i3]);
         assert_eq!(m.selection(), Some(i3));
         assert_eq!(m.anchor, Some(i1));
+    }
+
+    /// A(a1, a2)、B(b1, b2) 全部展開。
+    fn two_parents() -> (MindMap, [NodeId; 6]) {
+        let mut t = Tree::new();
+        let a1 = t.add_path(&["A", "a1"]).unwrap();
+        let a2 = t.add_path(&["A", "a2"]).unwrap();
+        let b1 = t.add_path(&["B", "b1"]).unwrap();
+        let b2 = t.add_path(&["B", "b2"]).unwrap();
+        let (a, b) = (t.parent(a1).unwrap(), t.parent(b1).unwrap());
+        let mut m = MindMap::new(Document::from_tree(t, None, UNTITLED.into(), None));
+        m.set_expanded(a, true);
+        m.set_expanded(b, true);
+        relayout(&mut m);
+        (m, [a, a1, a2, b, b1, b2])
+    }
+
+    #[test]
+    fn shift_range_crosses_parents_but_home_end_does_not() {
+        let (mut m, [_, a1, a2, _, b1, b2]) = two_parents();
+        m.click_node(a2);
+        m.nav_mark(Nav::Down, false, true);
+        m.nav_mark(Nav::Down, false, true);
+        assert_eq!(m.marks(), [a2, b1, b2]);
+        assert_eq!(m.anchor, Some(a2));
+        m.nav_mark(Nav::Up, false, true);
+        assert_eq!(m.marks(), [a2, b1]);
+        // Home、End 只在兄弟之間。
+        m.click_node(a2);
+        m.nav_mark(Nav::End, false, true);
+        assert_eq!(m.marks(), [a2]);
+        m.nav_mark(Nav::Home, false, true);
+        assert_eq!(m.marks(), [a1, a2]);
+    }
+
+    #[test]
+    fn ctrl_arrows_move_focus_and_keep_marks() {
+        let (mut m, [a, _, a2, b, b1, b2]) = two_parents();
+        m.click_node(a2);
+        m.nav_mark(Nav::Down, true, false);
+        assert_eq!((m.selection(), m.marks()), (Some(b1), vec![a2]));
+        m.toggle_mark(b1);
+        m.nav_left(true);
+        assert_eq!((m.selection(), m.marks()), (Some(b), vec![a2, b1]));
+        assert_eq!(m.anchor, Some(b1));
+        m.nav_mark(Nav::Up, true, false);
+        assert_eq!((m.selection(), m.marks()), (Some(a), vec![a2, b1]));
+        // 收合中的節點先展開再前進，多選不變。
+        m.set_expanded(b, false);
+        m.click_node(b);
+        relayout(&mut m);
+        assert!(m.nav_right(true));
+        relayout(&mut m);
+        m.forward_from(b, true);
+        assert_eq!((m.selection(), m.marks()), (Some(b1), vec![b]));
+        // 錨點在別層：Shift 從選取節點重新開始，並能連續延伸。
+        m.nav_mark(Nav::Up, false, true);
+        assert_eq!((m.marks(), m.anchor), (vec![a2, b1], Some(b1)));
+        m.nav_mark(Nav::Down, false, true);
+        m.nav_mark(Nav::Down, false, true);
+        assert_eq!(m.marks(), [b1, b2]);
+        // 不按 Ctrl 照舊清除多選。
+        m.nav_left(false);
+        assert!(m.marks().is_empty());
     }
 
     #[test]

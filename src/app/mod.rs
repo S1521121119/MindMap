@@ -2040,12 +2040,12 @@ impl MapView {
             return true;
         }
         match (key, ctrl, shift, alt) {
-            ("left", false, false, false) => {
-                self.nav_left(window, cx);
+            ("left", _, false, false) => {
+                self.nav_left(ctrl, window, cx);
                 true
             }
-            ("right", false, false, false) => {
-                self.nav_right(window, cx);
+            ("right", _, false, false) => {
+                self.nav_right(ctrl, window, cx);
                 true
             }
             // Shift+→：收合中就展開；已展開等同 →；沒有子節點不動。
@@ -2056,7 +2056,7 @@ impl MapView {
                 if self.map.expand_selected() {
                     self.after_select(window, cx);
                 } else if has_kids {
-                    self.nav_right(window, cx);
+                    self.nav_right(false, window, cx);
                 }
                 true
             }
@@ -2066,7 +2066,7 @@ impl MapView {
                 if self.map.collapse_selected() {
                     self.after_select(window, cx);
                 } else {
-                    self.nav_left(window, cx);
+                    self.nav_left(false, window, cx);
                 }
                 true
             }
@@ -2092,18 +2092,18 @@ impl MapView {
         }
     }
 
-    /// ←：退回父層。
-    fn nav_left(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.map.nav_left();
+    /// ←：退回父層。`ctrl`：保留多選，只移動選取。
+    fn nav_left(&mut self, ctrl: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.map.nav_left(ctrl);
         self.after_select(window, cx);
     }
 
-    /// →：收合中先展開，再沿路徑記憶前進到子節點。
-    fn nav_right(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.map.nav_right() {
+    /// →：收合中先展開，再沿路徑記憶前進到子節點。`ctrl`：保留多選，只移動選取。
+    fn nav_right(&mut self, ctrl: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.map.nav_right(ctrl) {
             self.relayout(window);
             if let Some(s) = self.map.selection() {
-                self.map.forward_from(s);
+                self.map.forward_from(s, ctrl);
             }
         }
         self.after_select(window, cx);
