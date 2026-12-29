@@ -74,7 +74,7 @@ fn load_image(dir: &Path, path: &str) -> Option<String> {
 }
 
 /// `%E4%B8%AD` → 中；不合法的 `%` 原樣保留，解出來不是 UTF-8 就用替代字元。
-fn percent_decode(text: &str) -> String {
+pub(super) fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

@@ -36,16 +36,75 @@ pub fn scan(dir: Option<&Path>) -> HashSet<Uid> {
         .collect()
 }
 
-/// 文件不存在就建立 `# {名稱}` + CRLF（UTF-8，無 BOM）。回傳文件路徑。
-pub fn ensure_doc(dir: &Path, uid: Uid, name: &str) -> Result<PathBuf, String> {
-    let path = doc_path(dir, uid);
-    if path.exists() {
-        return Ok(path);
+/// 文件的內容與寫回去時要保留的格式。
+pub struct DocText {
+    /// 檔案原本的位元組；還沒建立檔案時是 None。
+    pub raw: Option<Vec<u8>>,
+    /// 換行一律是 LF，不含 BOM。
+    pub text: String,
+    /// false 時 `text` 含有替代字元，不能寫回去。
+    pub utf8: bool,
+    crlf: bool,
+    bom: bool,
+}
+
+impl DocText {
+    /// 還沒建立的文件：`# {名稱}`，CRLF、無 BOM。
+    pub fn new(name: &str) -> Self {
+        DocText {
+            raw: None,
+            text: format!("# {name}\n"),
+            utf8: true,
+            crlf: true,
+            bom: false,
+        }
     }
-    let result = fs::create_dir_all(dir).and_then(|_| fs::write(&path, format!("# {name}\r\n")));
-    result
-        .map(|_| path.clone())
-        .map_err(|e| format!("無法建立文件：{}\n{e}", path.display()))
+
+    fn decode(raw: Vec<u8>) -> Self {
+        let utf8 = std::str::from_utf8(&raw).is_ok();
+        let full = String::from_utf8_lossy(&raw);
+        let body = full.strip_prefix('\u{feff}');
+        let bom = body.is_some();
+        let body = body.unwrap_or(&full);
+        // 還沒有換行的檔案用 CRLF，和新文件一樣。
+        let crlf = body.contains("\r\n") || !body.contains('\n');
+        let text = body.replace("\r\n", "\n");
+        DocText {
+            raw: Some(raw),
+            text,
+            utf8,
+            crlf,
+            bom,
+        }
+    }
+
+    /// 編輯後的文字轉成位元組，沿用原檔的換行與 BOM。
+    pub fn encode(&self, text: &str) -> Vec<u8> {
+        let mut text = text.replace("\r\n", "\n");
+        if self.crlf {
+            text = text.replace('\n', "\r\n");
+        }
+        if self.bom {
+            text.insert(0, '\u{feff}');
+        }
+        text.into_bytes()
+    }
+}
+
+pub fn read_doc(dir: &Path, uid: Uid) -> Result<DocText, String> {
+    let path = doc_path(dir, uid);
+    fs::read(&path)
+        .map(DocText::decode)
+        .map_err(|e| format!("無法讀取文件：{}\n{e}", path.display()))
+}
+
+/// 寫出文件，需要時建立文件資料夾。
+pub fn write_doc(dir: &Path, uid: Uid, bytes: &[u8]) -> Result<(), String> {
+    let path = doc_path(dir, uid);
+    fs::create_dir_all(dir)
+        .map_err(|e| e.to_string())
+        .and_then(|_| write_atomic(&path, bytes))
+        .map_err(|e| format!("無法儲存文件：{}\n{e}", path.display()))
 }
 
 /// 刪除節點文件：Windows 上移到資源回收筒（可以還原），其他平台直接刪除。文件本來就不在時視為成功。
@@ -204,15 +263,14 @@ mod tests {
     }
 
     #[test]
-    fn create_scan_and_never_overwrite() {
+    fn write_creates_folder_and_scan_finds_it() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("plan_docs");
         let u = Uid::random();
-        let p = ensure_doc(&dir, u, "Item 01").unwrap();
-        assert_eq!(fs::read(&p).unwrap(), b"# Item 01\r\n");
-        fs::write(&p, "edited").unwrap();
-        ensure_doc(&dir, u, "Other").unwrap();
-        assert_eq!(fs::read_to_string(&p).unwrap(), "edited");
+        let new = DocText::new("Item 01");
+        assert!(new.raw.is_none());
+        write_doc(&dir, u, &new.encode(&new.text)).unwrap();
+        assert_eq!(fs::read(doc_path(&dir, u)).unwrap(), b"# Item 01\r\n");
         fs::write(dir.join("notes.md"), "x").unwrap();
         fs::write(
             dir.join(format!("{}.md", u.to_string().to_uppercase())),
@@ -224,11 +282,35 @@ mod tests {
     }
 
     #[test]
+    fn read_doc_reports_missing_and_creates_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let u = Uid::random();
+        assert!(read_doc(tmp.path(), u).is_err());
+        assert!(!doc_path(tmp.path(), u).exists());
+    }
+
+    #[test]
+    fn doc_text_roundtrip_keeps_newlines_and_bom() {
+        for raw in [
+            "# 標題\r\n內文\r\n",
+            "# 標題\n內文\n",
+            "\u{feff}# 標題\r\n",
+            "一行",
+        ] {
+            let d = DocText::decode(raw.as_bytes().to_vec());
+            assert!(d.utf8 && !d.text.contains(['\r', '\u{feff}']), "{raw:?}");
+            assert_eq!(d.encode(&d.text), raw.as_bytes(), "{raw:?}");
+        }
+        // Big5 的「中文」：看得到但不能寫回去。
+        assert!(!DocText::decode(vec![0xa4, 0xa4, 0xa4, 0xe5]).utf8);
+    }
+
+    #[test]
     fn paste_copy_counts_unsaved_and_copies_independently() {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("a_docs");
         let (u1, u2, c1, c2) = (Uid::random(), Uid::random(), Uid::random(), Uid::random());
-        ensure_doc(&src, u1, "A").unwrap();
+        write_doc(&src, u1, b"# A\r\n").unwrap();
         let map = [(u1, c1), (u2, c2)];
         let r = copy_for_paste(Some(&src), None, &map);
         assert_eq!(r.unsaved, 1);
@@ -247,7 +329,7 @@ mod tests {
         let a = tmp.path().join("A_docs");
         let b = tmp.path().join("B_docs");
         let u = Uid::random();
-        ensure_doc(&a, u, "x").unwrap();
+        write_doc(&a, u, b"x").unwrap();
         fs::write(a.join("readme.md"), "skip").unwrap();
         copy_all(&a, &b).unwrap();
         assert!(doc_path(&b, u).is_file());

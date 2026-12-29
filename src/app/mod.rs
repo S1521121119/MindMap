@@ -1,5 +1,6 @@
 //! 應用程式外殼與畫布（§8～§10）：把 GPUI 的輸入翻成 `MindMap` 的呼叫，執行檔案與剪貼簿動作。
 
+mod doc_window;
 mod files;
 mod html_export;
 mod image;
@@ -52,6 +53,11 @@ pub fn run() {
         .filter(|p| p.is_file());
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
+        // 捲軸一律顯示：預設要移上去或捲動才出現，看不出文件還有下文。
+        let bars = &mut gpui_kit::base::Theme::global_mut(cx).scrollbar;
+        *bars = bars
+            .clone()
+            .with_mode(gpui_kit::base::ScrollbarMode::Always);
         cx.bind_keys([
             KeyBinding::new("tab", TabKey, Some(CONTEXT)),
             KeyBinding::new("shift-tab", ShiftTabKey, Some(CONTEXT)),
@@ -133,7 +139,6 @@ enum Gesture {
         node: Option<NodeId>,
         ctrl: bool,
         icon: Option<Icon>,
-        clicks: usize,
     },
     Drag(DragState),
     Marquee {
@@ -182,8 +187,6 @@ pub struct MapView {
     hover_node: bool,
     /// 下一次放開左鍵時略過（拖曳中按 Esc）。
     skip_click: bool,
-    /// 雙擊判定：第一下按到的節點。
-    first_click: Option<NodeId>,
     overlay: Option<files::Overlay>,
     /// 正在小地圖上按住拖曳。
     minimap_drag: bool,
@@ -207,7 +210,6 @@ impl MapView {
             line_height: (FONT_PX * 1.2).ceil(),
             hover_node: false,
             skip_click: false,
-            first_click: None,
             overlay: None,
             minimap_drag: false,
             alt: menu::AltState::Idle,
@@ -866,9 +868,19 @@ impl MapView {
                     self.after_edit(e, window, cx);
                 }
             }
-            Cmd::OpenDoc => {
+            Cmd::PreviewDoc => {
                 if let Some(n) = self.subject(target) {
-                    self.open_doc(n, window, cx);
+                    self.preview_doc(n, window, cx);
+                }
+            }
+            Cmd::EditDoc => {
+                if let Some(n) = self.subject(target) {
+                    self.edit_doc(n, window, cx);
+                }
+            }
+            Cmd::OpenExternal => {
+                if let Some(n) = self.subject(target) {
+                    self.open_external(n, window, cx);
                 }
             }
             Cmd::DeleteDoc => {
@@ -1177,48 +1189,6 @@ impl MapView {
         );
     }
 
-    /// 開啟節點文件，沒有就先建立（§10.9）。
-    fn open_doc(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.map.doc.tree().contains(node) {
-            return;
-        }
-        if self.map.doc.file_path.is_none() {
-            self.ask(
-                PromptLevel::Info,
-                "開啟文件",
-                "建立文件前要先存檔。要現在存檔嗎？",
-                &["是", "取消"],
-                window,
-                cx,
-                move |this, answer, window, cx| {
-                    if answer == 0 {
-                        this.save(false, window, cx, move |this, saved, window, cx| {
-                            if saved && this.map.doc.file_path.is_some() {
-                                this.open_doc(node, window, cx);
-                            }
-                        });
-                    }
-                },
-            );
-            return;
-        }
-        let Some(dir) = self.docs_dir() else { return };
-        let Some(uid) = self.map.doc.tree().uid(node) else {
-            return;
-        };
-        let name = self.map.doc.tree().name(node).to_string();
-        match docs::ensure_doc(&dir, uid, &name) {
-            Ok(path) => {
-                if self.map.docs.insert(uid) {
-                    self.relayout(window);
-                }
-                cx.open_with_system(&path);
-                cx.notify();
-            }
-            Err(msg) => self.alert("開啟文件", &msg, window, cx, |_, _, _| {}),
-        }
-    }
-
     /// 刪除節點文件（§10.9）：確認後把文件檔移到資源回收筒，節點本身不動。
     fn delete_doc(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
         let tree = self.map.doc.tree();
@@ -1290,7 +1260,6 @@ impl MapView {
                 }
                 if editing {
                     self.commit_edit(false, window, cx);
-                    self.first_click = None;
                     return;
                 }
                 window.focus(&self.focus, cx);
@@ -1301,7 +1270,6 @@ impl MapView {
                     node,
                     ctrl: e.modifiers.control,
                     icon,
-                    clicks: e.click_count,
                 };
             }
             MouseButton::Right => {
@@ -1330,7 +1298,6 @@ impl MapView {
                 node,
                 ctrl,
                 icon,
-                clicks,
             } if e.pressed_button == Some(MouseButton::Left) => {
                 if !beyond(pos, e.position) || icon.is_some() {
                     self.gesture = Gesture::Press {
@@ -1338,11 +1305,9 @@ impl MapView {
                         node,
                         ctrl,
                         icon,
-                        clicks,
                     };
                     return;
                 }
-                self.first_click = None;
                 match node {
                     Some(n) => {
                         if !self.map.is_marked(n) {
@@ -1572,11 +1537,7 @@ impl MapView {
     fn mouse_up(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         match std::mem::replace(&mut self.gesture, Gesture::None) {
             Gesture::Press {
-                node,
-                ctrl,
-                icon,
-                clicks,
-                ..
+                node, ctrl, icon, ..
             } if e.button == MouseButton::Left => {
                 if std::mem::take(&mut self.skip_click) {
                     return;
@@ -1586,11 +1547,7 @@ impl MapView {
                         self.map.toggle_expanded(n);
                         self.relayout(window);
                     }
-                    Some(Icon::Doc(n)) => {
-                        if clicks < 2 {
-                            self.open_doc(n, window, cx);
-                        }
-                    }
+                    Some(Icon::Doc(n)) => self.preview_doc(n, window, cx),
                     // 規則同 Ctrl+T，只切換這一個節點；推算父節點點了沒反應。
                     Some(Icon::Check(n)) => {
                         let e = self.map.doc.toggle_task(&[n]);
@@ -1601,15 +1558,8 @@ impl MapView {
                     None => match node {
                         Some(n) if ctrl => self.map.toggle_mark(n),
                         Some(n) => {
-                            let double = clicks >= 2 && self.first_click == Some(n);
                             self.map.click_node(n);
                             self.after_select(window, cx);
-                            if double {
-                                self.first_click = None;
-                                self.open_doc(n, window, cx);
-                            } else {
-                                self.first_click = Some(n);
-                            }
                         }
                         None if ctrl => {}
                         None => {
@@ -1755,7 +1705,7 @@ impl MapView {
         let m = k.modifiers;
         let key = k.key.as_str();
         if self.overlay.is_some() {
-            if key == "escape" && self.close_overlay_on_escape(window, cx) {
+            if self.doc_key(e, window, cx) || key == "escape" && self.close_overlay(window, cx) {
                 cx.stop_propagation();
             }
             return;
@@ -1849,6 +1799,11 @@ impl MapView {
         if !self.focus.is_focused(window) {
             return;
         }
+        // 按住空白鍵的自動重複不算：預覽關掉後不會馬上又打開。
+        if key == "space" && !m.modified() && e.is_held {
+            cx.stop_propagation();
+            return;
+        }
         if self.canvas_key(key, m, window, cx) {
             cx.stop_propagation();
         }
@@ -1919,7 +1874,7 @@ impl MapView {
         // MindMap 專屬。
         match (key, ctrl, shift, alt) {
             ("enter", true, false, false) => {
-                self.run(Cmd::OpenDoc, None, window, cx);
+                self.run(Cmd::EditDoc, None, window, cx);
                 return true;
             }
             ("enter", false, false, false) => {
@@ -1930,10 +1885,12 @@ impl MapView {
                 self.run(Cmd::SelectAll, None, window, cx);
                 return true;
             }
-            // 空白鍵：有子節點的選取節點展開／收合。
+            // 空白鍵：選取節點有文件就預覽；沒有文件而有子節點就展開／收合。
             ("space", false, false, false) => {
                 self.map.reset_digits();
-                if let Some(n) = self
+                if self.map.selection().is_some_and(|n| self.has_doc(n)) {
+                    self.run(Cmd::PreviewDoc, None, window, cx);
+                } else if let Some(n) = self
                     .map
                     .selection()
                     .filter(|&n| self.map.doc.tree().has_children(n))
@@ -2110,6 +2067,10 @@ impl MapView {
     }
 
     fn on_tab(&mut self, _shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // 視窗蓋著時不能動到後面的心智圖。
+        if self.overlay.is_some() {
+            return;
+        }
         if self.edit.is_some() {
             // 編輯框失去焦點的行為：非互動模式套用。
             self.commit_edit(false, window, cx);
@@ -2121,6 +2082,10 @@ impl MapView {
     // ---- 關閉 ----
 
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.doc_dirty() {
+            self.leave_doc(window, cx, |this, window, cx| this.close_window(window, cx));
+            return false;
+        }
         self.commit_edit(false, window, cx);
         if !self.map.doc.dirty {
             return true;
@@ -2434,9 +2399,11 @@ impl Render for MapView {
                 if let Some(path) = target {
                     cx.defer_in(window, move |this, window, cx| {
                         window.activate_window();
-                        this.commit_edit(false, window, cx);
-                        this.confirm_unsaved(window, cx, move |this, window, cx| {
-                            this.load_path(&path, window, cx)
+                        this.leave_doc(window, cx, move |this, window, cx| {
+                            this.commit_edit(false, window, cx);
+                            this.confirm_unsaved(window, cx, move |this, window, cx| {
+                                this.load_path(&path, window, cx)
+                            });
                         });
                     });
                 }

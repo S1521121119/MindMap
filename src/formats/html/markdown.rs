@@ -51,7 +51,7 @@ fn render_mermaid(source: &str) -> String {
 }
 
 /// 沒有協定（或只是 Windows 磁碟機代號）的路徑視為本機檔；http(s)、data、file、錨點都保留。
-fn is_local(dest: &str) -> bool {
+pub fn is_local(dest: &str) -> bool {
     if dest.is_empty() || dest.starts_with("//") || dest.starts_with('#') {
         return false;
     }

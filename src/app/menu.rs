@@ -42,7 +42,9 @@ pub enum Cmd {
     InsertBefore,
     InsertChild,
     Rename,
-    OpenDoc,
+    PreviewDoc,
+    EditDoc,
+    OpenExternal,
     DeleteDoc,
     Group,
     /// 切換待辦狀態（Ctrl+T）。
@@ -511,10 +513,15 @@ impl OpenMenu {
     ) -> Self {
         let map = &view.map;
         let tree = map.doc.tree();
-        let mut entries = vec![
+        let mut entries = Vec::new();
+        // 有文件的節點才有，放在最前面。
+        if target.is_some_and(|t| view.has_doc(t)) {
+            entries.extend([item("預覽", "Space", true, Cmd::PreviewDoc), Entry::Sep]);
+        }
+        entries.extend([
             item("復原", "Ctrl+Z", map.doc.can_undo(), Cmd::Undo),
             item("重做", "Ctrl+Y", map.doc.can_redo(), Cmd::Redo),
-        ];
+        ]);
         // 只在右鍵按在空白處時出現；放在前面，選單很長時也看得到。
         if on_empty {
             entries.extend([Entry::Sep, item("另存圖片...", "", true, Cmd::SaveImage)]);
@@ -523,7 +530,7 @@ impl OpenMenu {
             let drawn = map.is_drawn(t);
             let objects = view.objects(Some(t));
             let any_kids = objects.iter().any(|&n| tree.has_children(n));
-            let has_doc = tree.uid(t).is_some_and(|u| map.docs.contains(&u));
+            let has_doc = view.has_doc(t);
             let clip = view.has_clipboard_nodes(cx) || map.cut.is_some();
             let parent = tree.parent(t).unwrap_or(crate::tree::ROOT);
             let sib_ok = clip && !map.in_cut_subtree(parent);
@@ -537,14 +544,19 @@ impl OpenMenu {
                 item("重新命名", "F2", drawn, Cmd::Rename),
                 item(
                     if has_doc {
-                        "開啟文件"
+                        "編輯文件"
                     } else {
                         "建立文件"
                     },
                     "Ctrl+Enter",
                     true,
-                    Cmd::OpenDoc,
+                    Cmd::EditDoc,
                 ),
+            ]);
+            if has_doc {
+                entries.push(item("外部開啟", "", true, Cmd::OpenExternal));
+            }
+            entries.extend([
                 item("刪除文件", "Ctrl+Del", has_doc, Cmd::DeleteDoc),
                 item("群組", "Ctrl+G", drawn, Cmd::Group),
                 Entry::Sep,

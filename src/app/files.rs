@@ -6,9 +6,11 @@ use std::sync::Arc;
 
 use gpui_kit::base::input::{Textarea, TextareaState};
 use gpui_kit::base::{Scrollbar, ScrollbarMode};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::MapView;
+use super::doc_window::{DialogParts, DocWindow};
 use super::html_export::{self, HtmlJob};
 use super::image::{self, Png};
 use super::menu::Import;
@@ -31,6 +33,8 @@ pub enum Overlay {
         image: Arc<Image>,
         scroll: ScrollHandle,
     },
+    /// 節點文件的編輯與預覽（§10.9）。
+    Doc(DocWindow),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -85,7 +89,7 @@ impl Import {
 }
 
 /// 總是顯示的捲軸（預設只在捲動時短暫出現）。
-fn always_scrollbar() -> gpui_kit::base::input::EditorScrollbarRenderer {
+pub(super) fn always_scrollbar() -> gpui_kit::base::input::EditorScrollbarRenderer {
     Rc::new(|context, _, _| {
         Scrollbar::new(&context)
             .axis(context.axis())
@@ -669,19 +673,7 @@ impl MapView {
 
     pub(super) fn render_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let overlay = self.overlay.as_ref()?;
-        let button = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .px(px(14.))
-                .py(px(4.))
-                .border_1()
-                .border_color(rgb(0xa0a0a0))
-                .rounded(px(3.))
-                .bg(rgb(0xf0f0f0))
-                .hover(|s| s.bg(rgb(0xe0e8f4)))
-                .cursor_pointer()
-                .child(label)
-        };
+        let button = |id: &'static str, label: &'static str| dialog_button(id, label, true);
         let close = |cx: &mut Context<Self>| {
             button("overlay-close", "關閉")
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -691,9 +683,9 @@ impl MapView {
                 }))
                 .into_any_element()
         };
-        let (title, body, buttons): (&str, AnyElement, Vec<AnyElement>) = match overlay {
+        let (title, body, left, buttons): DialogParts = match overlay {
             Overlay::Import(kind, input) => (
-                kind.title(),
+                kind.title().to_string(),
                 div()
                     .flex_1()
                     .p(px(6.))
@@ -703,6 +695,7 @@ impl MapView {
                     .text_size(px(super::FONT_PX))
                     .child(Textarea::new(input))
                     .into_any_element(),
+                Vec::new(),
                 vec![
                     button("import-ok", "匯入")
                         .on_click(cx.listener(|this, _, window, cx| this.do_import(window, cx)))
@@ -719,7 +712,7 @@ impl MapView {
             Overlay::Text { kind, text, input } => {
                 let (kind, copy_text, save_text) = (*kind, text.clone(), text.clone());
                 (
-                    kind.title(),
+                    kind.title().to_string(),
                     div()
                         .flex_1()
                         .min_h_0()
@@ -731,6 +724,7 @@ impl MapView {
                         .line_height(px(super::FONT_PX * 1.3))
                         .child(Textarea::new(input))
                         .into_any_element(),
+                    Vec::new(),
                     vec![
                         button("text-copy", "複製")
                             .on_click(cx.listener(move |_, _, _, cx| {
@@ -751,7 +745,7 @@ impl MapView {
             Overlay::Image { png, image, scroll } => {
                 let (copy_png, save_png) = (png.clone(), png.clone());
                 (
-                    "匯出圖片",
+                    "匯出圖片".to_string(),
                     div()
                         .relative()
                         .flex_1()
@@ -774,6 +768,7 @@ impl MapView {
                         )
                         .child(Scrollbar::new(scroll).mode(ScrollbarMode::Always))
                         .into_any_element(),
+                    Vec::new(),
                     vec![
                         button("image-copy", "複製")
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -791,7 +786,10 @@ impl MapView {
                     ],
                 )
             }
+            Overlay::Doc(d) => self.render_doc(d, cx),
         };
+        // 文件要讀，視窗越大給越多空間；其他視窗維持固定大小。
+        let doc = matches!(overlay, Overlay::Doc(_));
         Some(
             div()
                 .absolute()
@@ -805,6 +803,7 @@ impl MapView {
                     div()
                         .w(px(600.))
                         .h(px(420.))
+                        .when(doc, |d| d.w(relative(0.9)).max_w(px(960.)).h(relative(0.9)))
                         .flex()
                         .flex_col()
                         .gap(px(8.))
@@ -813,14 +812,15 @@ impl MapView {
                         .border_1()
                         .border_color(rgb(0x808080))
                         .shadow_lg()
-                        .child(div().text_size(px(14.)).child(title.to_string()))
+                        .child(div().text_size(px(14.)).truncate().child(title))
                         .child(body)
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
-                                .justify_end()
                                 .gap(px(8.))
+                                .children(left)
+                                .child(div().flex_1())
                                 .children(buttons),
                         ),
                 )
@@ -828,16 +828,31 @@ impl MapView {
         )
     }
 
-    pub(super) fn close_overlay_on_escape(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.overlay.take().is_some() {
             window.focus(&self.focus, cx);
             cx.notify();
             return true;
         }
         false
+    }
+}
+
+/// 視窗下方的按鈕；不能按時變灰。
+pub(super) fn dialog_button(id: &'static str, label: &'static str, enabled: bool) -> Stateful<Div> {
+    let base = div()
+        .id(id)
+        .px(px(14.))
+        .py(px(4.))
+        .border_1()
+        .rounded(px(3.))
+        .bg(rgb(0xf0f0f0))
+        .child(label);
+    if enabled {
+        base.border_color(rgb(0xa0a0a0))
+            .hover(|s| s.bg(rgb(0xe0e8f4)))
+            .cursor_pointer()
+    } else {
+        base.border_color(rgb(0xd0d0d0)).text_color(rgb(0xa0a0a0))
     }
 }
