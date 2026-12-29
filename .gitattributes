@@ -1,0 +1,3 @@
+# Assets embedded in the HTML export; keep them out of the GitHub language stats.
+src/formats/html/page.css linguist-detectable=false
+src/formats/html/page.js linguist-detectable=false
