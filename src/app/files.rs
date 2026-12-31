@@ -1,11 +1,13 @@
 //! 開檔、存檔、匯入、匯出與未存確認（§10.4～§10.8）。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::base::input::{Textarea, TextareaState};
-use gpui_kit::base::{Scrollbar, ScrollbarMode};
+use gpui_kit::base::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -17,17 +19,19 @@ use super::menu::Import;
 use crate::docs;
 use crate::document::{Document, UNTITLED};
 use crate::formats::{Warnings, csv, native, outline, tree_text};
-use crate::tree::{NodeId, ROOT, Tree};
+use crate::tree::{NodeId, ROOT, Tree, Uid};
 
 /// 應用程式內的模態視窗。
 pub enum Overlay {
     Import(Import, Entity<TextareaState>),
-    /// 大綱、樹狀圖或表格的預覽：唯讀、可選取、可捲動。
+    /// 大綱或樹狀圖的預覽：唯讀、可選取、可捲動。
     Text {
         kind: TextExport,
         text: SharedString,
         input: Entity<TextareaState>,
     },
+    /// 表格的預覽。
+    Table(TablePreview),
     Image {
         png: Arc<Png>,
         image: Arc<Image>,
@@ -37,11 +41,53 @@ pub enum Overlay {
     Doc(DocWindow),
 }
 
+const TABLE_TITLE: &str = "匯出表格";
+const TABLE_ROW_H: f32 = 24.0;
+const TABLE_CELL_PAD: f32 = 8.0;
+const TABLE_MAX_COL_W: f32 = 320.0;
+/// 右邊與下面留給捲軸的空間，捲到底時不會蓋住內容。
+const TABLE_SCROLLBAR_ROOM: f32 = 14.0;
+/// 「複製成功」顯示多久。
+const COPIED_SHOWN: Duration = Duration::from_secs(2);
+
+pub struct TablePreview {
+    /// 第一列是表頭。
+    rows: Rc<Vec<Vec<String>>>,
+    widths: Rc<Vec<f32>>,
+    /// 左右捲動整張表（含表頭）；上下只捲資料列。
+    across: ScrollHandle,
+    down: UniformListScrollHandle,
+}
+
+/// 表格上下捲軸：資料列和整張表一樣寬，右緣常在畫面外，所以左右位置改用外框的。
+#[derive(Clone)]
+struct TableDown {
+    across: ScrollHandle,
+    down: UniformListScrollHandle,
+}
+
+impl ScrollbarHandle for TableDown {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        let (frame, mut rows) = (self.across.bounds(), self.down.viewport_bounds());
+        rows.origin.x = frame.origin.x;
+        rows.size.width = frame.size.width;
+        rows
+    }
+    fn offset(&self) -> Point<Pixels> {
+        self.down.offset()
+    }
+    fn set_offset(&self, offset: Point<Pixels>) {
+        ScrollbarHandle::set_offset(&self.down, offset);
+    }
+    fn content_size(&self) -> Size<Pixels> {
+        self.down.content_size()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum TextExport {
     Outline,
     Tree,
-    Csv,
 }
 
 impl TextExport {
@@ -49,21 +95,39 @@ impl TextExport {
         match self {
             TextExport::Outline => "匯出大綱",
             TextExport::Tree => "匯出樹狀圖",
-            TextExport::Csv => "匯出表格",
         }
     }
-    fn ext(self) -> &'static str {
-        match self {
-            TextExport::Outline | TextExport::Tree => "txt",
-            TextExport::Csv => "csv",
-        }
+}
+
+/// 表格存檔的分隔符號：副檔名是 `.txt` 就用 Tab，其他用逗號。
+fn table_delimiter(path: &Path) -> char {
+    match path.extension() {
+        Some(e) if e.eq_ignore_ascii_case("txt") => '\t',
+        _ => ',',
     }
-    fn filter(self) -> (&'static str, &'static [&'static str]) {
-        match self {
-            TextExport::Outline | TextExport::Tree => ("文字檔", &["txt"]),
-            TextExport::Csv => ("CSV", &["csv"]),
-        }
-    }
+}
+
+/// 表格的一列；表頭用灰底。
+fn table_row(cells: &[String], widths: &[f32], header: bool) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .flex_none()
+        .h(px(TABLE_ROW_H))
+        .children(cells.iter().zip(widths).map(|(cell, &w)| {
+            div()
+                .flex_none()
+                .w(px(w))
+                .h_full()
+                .px(px(TABLE_CELL_PAD))
+                .flex()
+                .items_center()
+                .border_r_1()
+                .border_b_1()
+                .border_color(rgb(0xd0d0d0))
+                .when(header, |d| d.bg(rgb(0xf0f0f0)))
+                .child(div().w_full().truncate().child(cell.clone()))
+        }))
 }
 
 impl Import {
@@ -156,16 +220,18 @@ impl MapView {
         );
     }
 
-    /// 換上新的文件（§10.5「載入樹」）。
+    /// 換上新的文件（§10.5「載入樹」）；`expanded` 是一開始就展開的節點。
     pub(super) fn load_document(
         &mut self,
         doc: Document,
+        expanded: &HashSet<Uid>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.edit = None;
         self.gesture = super::Gesture::None;
         self.map.replace_document(doc);
+        self.map.expand_uids(expanded);
         self.origin = (0.0, 0.0);
         self.refresh_docs();
         self.relayout(window);
@@ -195,7 +261,7 @@ impl MapView {
         let is_csv = path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("csv"));
-        let (doc, warnings) = if is_csv {
+        let (doc, expanded, warnings) = if is_csv {
             let text = csv::decode(&bytes);
             let mut warnings = Warnings::default();
             if text.trim().is_empty() {
@@ -205,12 +271,14 @@ impl MapView {
             warnings.extend(w);
             (
                 Document::from_tree(tree, None, file_name(path), Some(path.to_path_buf())),
+                HashSet::new(),
                 warnings,
             )
         } else {
             match native::read(&String::from_utf8_lossy(&bytes)) {
-                Ok((tree, w)) => (
+                Ok((tree, expanded, w)) => (
                     Document::from_tree(tree, Some(path.to_path_buf()), file_name(path), None),
+                    expanded,
                     w,
                 ),
                 Err(msg) => {
@@ -219,7 +287,7 @@ impl MapView {
                 }
             }
         };
-        self.load_document(doc, window, cx);
+        self.load_document(doc, &expanded, window, cx);
         super::recent::add(path);
         if !warnings.is_empty() {
             self.alert("開啟", &warnings.joined(), window, cx, |_, _, _| {});
@@ -314,7 +382,7 @@ impl MapView {
             self.alert("儲存", &msg, window, cx, |_, _, _| {});
             return false;
         }
-        let text = native::write(self.map.doc.tree());
+        let text = native::write(self.map.doc.tree(), &self.map.expanded_uids());
         if let Err(msg) = docs::write_atomic(path, text.as_bytes()) {
             self.alert("儲存", &msg, window, cx, |_, _, _| {});
             return false;
@@ -368,7 +436,7 @@ impl MapView {
             this.overlay = None;
             let mut doc = Document::from_tree(tree, None, UNTITLED.into(), None);
             doc.dirty = true;
-            this.load_document(doc, window, cx);
+            this.load_document(doc, &HashSet::new(), window, cx);
             window.focus(&this.focus, cx);
         };
         if warnings.is_empty() {
@@ -408,10 +476,31 @@ impl MapView {
         cx: &mut Context<Self>,
     ) {
         self.commit_edit(false, window, cx);
-        match csv::write(&self.export_tree(part.as_deref())) {
-            Ok(text) => self.open_text_preview(TextExport::Csv, text, window, cx),
-            Err(msg) => self.alert(TextExport::Csv.title(), &msg, window, cx, |_, _, _| {}),
-        }
+        let rows = match csv::table(&self.export_tree(part.as_deref())) {
+            Ok(rows) => rows,
+            Err(msg) => {
+                self.alert(TABLE_TITLE, &msg, window, cx, |_, _, _| {});
+                return;
+            }
+        };
+        // 每欄只量看起來最長的那一格：列數可能上萬，逐格量太慢。
+        let looks =
+            |s: &str| -> usize { s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum() };
+        let widths = (0..rows[0].len())
+            .map(|i| {
+                let longest = rows.iter().map(|r| r[i].as_str()).max_by_key(|s| looks(s));
+                let w = Self::text_width(window, longest.unwrap_or_default());
+                (w.ceil() + 2.0 * TABLE_CELL_PAD + 2.0).min(TABLE_MAX_COL_W)
+            })
+            .collect();
+        self.copied = None;
+        self.overlay = Some(Overlay::Table(TablePreview {
+            rows: Rc::new(rows),
+            widths: Rc::new(widths),
+            across: ScrollHandle::new(),
+            down: UniformListScrollHandle::new(),
+        }));
+        cx.notify();
     }
 
     pub(super) fn export_outline(
@@ -454,6 +543,7 @@ impl MapView {
             state
         });
         input.update(cx, |s, cx| s.focus(window, cx));
+        self.copied = None;
         self.overlay = Some(Overlay::Text {
             kind,
             text: text.into(),
@@ -462,30 +552,55 @@ impl MapView {
         cx.notify();
     }
 
+    /// 放上剪貼簿，並在視窗左下顯示「複製成功」一會兒。
+    fn copy_export(&mut self, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.show_copied(cx);
+    }
+
+    fn show_copied(&mut self, cx: &mut Context<Self>) {
+        self.copy_count += 1;
+        let id = self.copy_count;
+        self.copied = Some(id);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_SHOWN).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.copied == Some(id) {
+                    this.copied = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 另存文字檔（UTF-8 含 BOM）；`text` 依選好的路徑決定內容。
     fn save_text(
         &mut self,
-        kind: TextExport,
-        text: SharedString,
+        title: &'static str,
+        filters: &'static [(&'static str, &'static [&'static str])],
+        text: impl FnOnce(&Path) -> String + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (name, dir) = self.default_target(kind.ext());
-        let (filter_name, filter_ext) = kind.filter();
+        let (name, dir) = self.default_target(filters[0].1[0]);
         cx.spawn_in(window, async move |this, cx| {
             let mut dialog = rfd::AsyncFileDialog::new()
-                .set_title(kind.title())
-                .add_filter(filter_name, filter_ext)
-                .add_filter("所有檔案", &["*"])
+                .set_title(title)
                 .set_file_name(name);
+            for (name, exts) in filters {
+                dialog = dialog.add_filter(*name, exts);
+            }
             if let Some(d) = dir {
                 dialog = dialog.set_directory(d);
             }
             if let Some(path) = dialog.save_file().await.map(|h| h.path().to_path_buf()) {
                 let mut bytes = vec![0xEF, 0xBB, 0xBF];
-                bytes.extend_from_slice(text.as_bytes());
+                bytes.extend_from_slice(text(&path).as_bytes());
                 if let Err(msg) = docs::write_atomic(&path, &bytes) {
                     let _ = this.update_in(cx, |this, window, cx| {
-                        this.alert(kind.title(), &msg, window, cx, |_, _, _| {})
+                        this.alert(title, &msg, window, cx, |_, _, _| {})
                     });
                 }
             }
@@ -683,6 +798,19 @@ impl MapView {
                 }))
                 .into_any_element()
         };
+        let copied = || -> Vec<AnyElement> {
+            self.copied
+                .map(|_| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .text_color(rgb(0x107c10))
+                        .child("✓ 複製成功")
+                        .into_any_element()
+                })
+                .into_iter()
+                .collect()
+        };
         let (title, body, left, buttons): DialogParts = match overlay {
             Overlay::Import(kind, input) => (
                 kind.title().to_string(),
@@ -724,18 +852,106 @@ impl MapView {
                         .line_height(px(super::FONT_PX * 1.3))
                         .child(Textarea::new(input))
                         .into_any_element(),
-                    Vec::new(),
+                    copied(),
                     vec![
                         button("text-copy", "複製")
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    copy_text.to_string(),
-                                ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_export(copy_text.to_string(), cx)
                             }))
                             .into_any_element(),
                         button("text-save", "儲存...")
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.save_text(kind, save_text.clone(), window, cx)
+                                let text = save_text.to_string();
+                                this.save_text(
+                                    kind.title(),
+                                    &[("文字檔", &["txt"]), ("所有檔案", &["*"])],
+                                    move |_| text,
+                                    window,
+                                    cx,
+                                )
+                            }))
+                            .into_any_element(),
+                        close(cx),
+                    ],
+                )
+            }
+            Overlay::Table(t) => {
+                let total: f32 = t.widths.iter().sum();
+                let (rows, widths) = (t.rows.clone(), t.widths.clone());
+                let list = uniform_list(
+                    "table-rows",
+                    rows.len() - 1,
+                    move |range: std::ops::Range<usize>, _, _| {
+                        range
+                            .map(|i| table_row(&rows[i + 1], &widths, false))
+                            .collect::<Vec<_>>()
+                    },
+                )
+                .track_scroll(&t.down)
+                .flex_1()
+                .min_h_0();
+                let copy = |id: &'static str, label: &'static str, delimiter: char| {
+                    let rows = t.rows.clone();
+                    button(id, label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.copy_export(csv::join(&rows, delimiter), cx)
+                        }))
+                        .into_any_element()
+                };
+                let save_rows = t.rows.clone();
+                let down = TableDown {
+                    across: t.across.clone(),
+                    down: t.down.clone(),
+                };
+                (
+                    TABLE_TITLE.to_string(),
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .border_1()
+                        .border_color(rgb(0xa0a0a0))
+                        .font_family(super::FONT_FAMILY)
+                        .text_size(px(super::FONT_PX))
+                        .child(
+                            div()
+                                .id("table-preview")
+                                .size_full()
+                                .overflow_x_scroll()
+                                .restrict_scroll_to_axis()
+                                .track_scroll(&t.across)
+                                .child(
+                                    div()
+                                        .w(px(total + TABLE_SCROLLBAR_ROOM))
+                                        .pb(px(TABLE_SCROLLBAR_ROOM))
+                                        .min_w_full()
+                                        .h_full()
+                                        .flex()
+                                        .flex_col()
+                                        .child(table_row(&t.rows[0], &t.widths, true))
+                                        .child(list),
+                                ),
+                        )
+                        .child(Scrollbar::vertical(&down).mode(ScrollbarMode::Always))
+                        .child(Scrollbar::horizontal(&t.across).mode(ScrollbarMode::Always))
+                        .into_any_element(),
+                    copied(),
+                    vec![
+                        copy("table-copy-csv", "複製(csv)", ','),
+                        copy("table-copy-tab", "複製(tab)", '\t'),
+                        button("table-save", "儲存...")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let rows = save_rows.clone();
+                                this.save_text(
+                                    TABLE_TITLE,
+                                    &[
+                                        ("CSV (逗號分隔)", &["csv"]),
+                                        ("文字檔 (Tab 字元分隔)", &["txt"]),
+                                    ],
+                                    move |path| csv::join(&rows, table_delimiter(path)),
+                                    window,
+                                    cx,
+                                )
                             }))
                             .into_any_element(),
                         close(cx),
@@ -854,5 +1070,18 @@ pub(super) fn dialog_button(id: &'static str, label: &'static str, enabled: bool
             .cursor_pointer()
     } else {
         base.border_color(rgb(0xd0d0d0)).text_color(rgb(0xa0a0a0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::table_delimiter;
+    use std::path::Path;
+
+    #[test]
+    fn table_delimiter_follows_extension() {
+        assert_eq!(table_delimiter(Path::new("a.csv")), ',');
+        assert_eq!(table_delimiter(Path::new("a.b.TXT")), '\t');
+        assert_eq!(table_delimiter(Path::new("txt")), ',');
     }
 }

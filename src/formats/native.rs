@@ -9,13 +9,17 @@ use crate::tree::{ROOT, Subtree, TaskState, Tree, Uid, normalize_name};
 
 pub const VERSION: u64 = 1;
 
-/// 寫出整棵樹。
-pub fn write(tree: &Tree) -> String {
-    write_subtrees(&tree.snapshots(tree.children(ROOT)), None)
+/// 寫出整棵樹；`expanded` 是展開中的節點。
+pub fn write(tree: &Tree, expanded: &HashSet<Uid>) -> String {
+    write_roots(&tree.snapshots(tree.children(ROOT)), None, expanded)
 }
 
-/// 寫出一串第一層快照；`docs_dir` 只給剪貼簿用。
+/// 寫出一串第一層快照給剪貼簿用；不寫展開狀態。
 pub fn write_subtrees(roots: &[Subtree], docs_dir: Option<&str>) -> String {
+    write_roots(roots, docs_dir, &HashSet::new())
+}
+
+fn write_roots(roots: &[Subtree], docs_dir: Option<&str>, expanded: &HashSet<Uid>) -> String {
     let mut out = String::from("{\r\n  \"format\": \"mindmap\",\r\n  \"version\": 1,\r\n");
     if let Some(dir) = docs_dir {
         out.push_str(&format!("  \"docs_dir\": {},\r\n", json_str(dir)));
@@ -25,7 +29,7 @@ pub fn write_subtrees(roots: &[Subtree], docs_dir: Option<&str>) -> String {
         return out;
     }
     out.push_str("  \"nodes\": [\r\n");
-    write_list(roots, 2, &mut out);
+    write_list(roots, 2, expanded, &mut out);
     out.push_str("  ]\r\n}\r\n");
     out
 }
@@ -34,7 +38,7 @@ fn json_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
 
-fn write_list(nodes: &[Subtree], level: usize, out: &mut String) {
+fn write_list(nodes: &[Subtree], level: usize, expanded: &HashSet<Uid>, out: &mut String) {
     let pad = "  ".repeat(level);
     for (i, n) in nodes.iter().enumerate() {
         out.push_str(&format!(
@@ -48,8 +52,11 @@ fn write_list(nodes: &[Subtree], level: usize, out: &mut String) {
             out.push_str(&format!(",\r\n{pad}  \"type\": \"{}\"", task.key()));
         }
         if !n.children.is_empty() {
+            if n.uid.is_some_and(|u| expanded.contains(&u)) {
+                out.push_str(&format!(",\r\n{pad}  \"expanded\": true"));
+            }
             out.push_str(&format!(",\r\n{pad}  \"children\": [\r\n"));
-            write_list(&n.children, level + 2, out);
+            write_list(&n.children, level + 2, expanded, out);
             out.push_str(&format!("{pad}  ]"));
         }
         out.push_str(&format!("\r\n{pad}}}"));
@@ -57,10 +64,11 @@ fn write_list(nodes: &[Subtree], level: usize, out: &mut String) {
     }
 }
 
-/// 讀取結果：第一層快照、剪貼簿的 `docs_dir`、警告。
+/// 讀取結果：第一層快照、剪貼簿的 `docs_dir`、展開中的節點、警告。
 pub struct Parsed {
     pub roots: Vec<Subtree>,
     pub docs_dir: Option<String>,
+    pub expanded: HashSet<Uid>,
     pub warnings: Warnings,
 }
 
@@ -93,6 +101,7 @@ pub fn parse(text: &str, rename_top: bool) -> Result<Parsed, String> {
     let mut ctx = Ctx {
         warnings: Warnings::default(),
         seen: HashSet::new(),
+        expanded: HashSet::new(),
     };
     let roots = ctx.list(nodes, &[], rename_top);
     Ok(Parsed {
@@ -101,19 +110,25 @@ pub fn parse(text: &str, rename_top: bool) -> Result<Parsed, String> {
             .get("docs_dir")
             .and_then(Value::as_str)
             .map(str::to_string),
+        expanded: ctx.expanded,
         warnings: ctx.warnings,
     })
 }
 
-/// 讀檔：同層一律避開同名，回傳整棵樹。
-pub fn read(text: &str) -> Result<(Tree, Warnings), String> {
+/// 讀檔：同層一律避開同名，回傳整棵樹、展開中的節點與警告。
+pub fn read(text: &str) -> Result<(Tree, HashSet<Uid>, Warnings), String> {
     let parsed = parse(text, true)?;
-    Ok((Tree::from_subtrees(&parsed.roots), parsed.warnings))
+    Ok((
+        Tree::from_subtrees(&parsed.roots),
+        parsed.expanded,
+        parsed.warnings,
+    ))
 }
 
 struct Ctx {
     warnings: Warnings,
     seen: HashSet<Uid>,
+    expanded: HashSet<Uid>,
 }
 
 fn show(path: &[String]) -> String {
@@ -172,6 +187,10 @@ impl Ctx {
                 Some(u) => u,
             };
             self.seen.insert(uid);
+            // 只是畫面狀態：值不對就當作收合，不警告。
+            if obj.get("expanded").and_then(Value::as_bool) == Some(true) {
+                self.expanded.insert(uid);
+            }
             // 不認得的 type 當成一般節點，存檔時就不再寫出。
             let task = match obj.get("type") {
                 None => None,
@@ -210,6 +229,14 @@ impl Ctx {
 mod tests {
     use super::*;
     use crate::tree::NodeId;
+
+    fn write(tree: &Tree) -> String {
+        super::write(tree, &HashSet::new())
+    }
+
+    fn read(text: &str) -> Result<(Tree, Warnings), String> {
+        super::read(text).map(|(t, _, w)| (t, w))
+    }
 
     fn uids(tree: &Tree) -> Vec<(NodeId, Uid)> {
         tree.descendants(ROOT)
@@ -302,6 +329,32 @@ mod tests {
         assert_eq!(tree.task(tree.children(ROOT)[1]), Some(TaskState::ToDo));
         assert!(w.joined().contains("type 無法辨識，已當成一般節點：A"));
         assert!(!write(&tree).contains("blocked"));
+    }
+
+    #[test]
+    fn expanded_roundtrip_and_bad_values() {
+        let mut t = sample();
+        let device = t.add_path(&["Device"]).unwrap();
+        let motor = t.add_path(&["Device", "Motor"]).unwrap();
+        let info = t.add_path(&["Device", "Info"]).unwrap();
+        let set = |ns: &[NodeId]| -> HashSet<Uid> { ns.iter().filter_map(|&n| t.uid(n)).collect() };
+        // 沒有子節點的 Info 不寫。
+        let text = super::write(&t, &set(&[device, info]));
+        assert_eq!(text.matches("\"expanded\": true").count(), 1);
+        let (back, open, w) = super::read(&text).unwrap();
+        assert!(w.is_empty());
+        assert_eq!(open, set(&[device]));
+        assert!(!open.contains(&t.uid(motor).unwrap()));
+        assert_eq!(super::write(&back, &open), text);
+
+        // 舊檔沒有這個欄位；值不是 true 就當作收合，沒有警告。
+        assert!(super::read(&write(&t)).unwrap().1.is_empty());
+        for bad in ["false", "1", "\"true\"", "null"] {
+            let (_, open, w) = super::read(&text.replace("true", bad)).unwrap();
+            assert!(open.is_empty() && w.is_empty());
+        }
+        // 剪貼簿不帶展開狀態。
+        assert!(!write_subtrees(&t.snapshots(&[device]), None).contains("expanded"));
     }
 
     #[test]

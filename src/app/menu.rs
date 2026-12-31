@@ -26,6 +26,8 @@ pub enum Cmd {
     ExportText,
     ExportImage,
     ExportHtml,
+    /// 匯出選取項目的樹狀圖，沒有選取時是整張圖（F3）。
+    ExportTreeText,
     /// 只匯出選取的項目（右鍵選單）。
     ExportSelection(Export),
     SaveImage,
@@ -51,6 +53,8 @@ pub enum Cmd {
     ToggleTask,
     /// 切換節點樣式：一般節點 ↔ TaskNode（Ctrl+Shift+T）。
     ToggleKind,
+    /// 展開或摺疊對象自己這一層（F）。
+    ToggleFold,
     ExpandAll,
     CollapseAll,
     ToggleIndex,
@@ -66,6 +70,16 @@ pub enum Cmd {
     ZoomReset,
     ZoomFit,
     ToggleMark,
+}
+
+impl Cmd {
+    /// 從選單執行後選單不關（檢視 > 待辦）：可以連續改幾項，按 Esc 或點別處才關。
+    pub fn keeps_menu_open(self) -> bool {
+        matches!(
+            self,
+            Cmd::ShowAllTasks | Cmd::HideAllTasks | Cmd::ToggleTaskFilter(_)
+        )
+    }
 }
 
 /// 匯入格式。
@@ -403,6 +417,19 @@ impl OpenMenu {
         menu
     }
 
+    /// 依目前狀態重建項目（打勾會變），反白與展開的子選單不變。
+    pub fn refreshed(self, view: &MapView, cx: &App) -> Self {
+        let Some(index) = self.bar_index else {
+            return self;
+        };
+        OpenMenu {
+            highlight: self.highlight,
+            sub: self.sub,
+            keyboard: self.keyboard,
+            ..OpenMenu::bar(view, index, false, cx)
+        }
+    }
+
     fn sub_entries(&self) -> Option<&[Entry]> {
         match self.entries.get(self.sub.as_ref()?.parent)? {
             Entry::Sub { entries, .. } => Some(entries),
@@ -530,12 +557,16 @@ impl OpenMenu {
             let drawn = map.is_drawn(t);
             let objects = view.objects(Some(t));
             let any_kids = objects.iter().any(|&n| tree.has_children(n));
+            let can_fold = view
+                .marked_objects(Some(t))
+                .iter()
+                .any(|&n| tree.has_children(n));
             let has_doc = view.has_doc(t);
             let clip = view.has_clipboard_nodes(cx) || map.cut.is_some();
             let parent = tree.parent(t).unwrap_or(crate::tree::ROOT);
             let sib_ok = clip && !map.in_cut_subtree(parent);
             let child_ok = clip && !map.in_cut_subtree(t);
-            let task_ok = map.doc.can_toggle_task(&view.task_objects(Some(t)));
+            let task_ok = map.doc.can_toggle_task(&view.marked_objects(Some(t)));
             entries.extend([
                 Entry::Sep,
                 item("插入之前", "Ctrl+Shift+I", drawn, Cmd::InsertBefore),
@@ -596,7 +627,7 @@ impl OpenMenu {
                         ),
                         item(
                             "樹狀圖 (.txt)...",
-                            "",
+                            "F3",
                             true,
                             Cmd::ExportSelection(Export::Text),
                         ),
@@ -623,6 +654,7 @@ impl OpenMenu {
                 Entry::Sep,
                 item("刪除", "Del", true, Cmd::Delete),
                 Entry::Sep,
+                item("展開/摺疊", "F", can_fold, Cmd::ToggleFold),
                 item("全部展開", "*", any_kids, Cmd::ExpandAll),
                 item("全部摺疊", "/", any_kids, Cmd::CollapseAll),
             ]);
@@ -669,6 +701,15 @@ pub fn menu_bar(view: &MapView, cx: &mut Context<MapView>) -> impl IntoElement {
         .border_b_1()
         .border_color(rgb(0xd8d8d8))
         .text_size(px(13.))
+        // 點標題以外的地方：關掉選單。
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                if this.menu.take().is_some() {
+                    cx.notify();
+                }
+            }),
+        )
         .children(BAR_TITLES.iter().enumerate().map(|(i, title)| {
             div()
                 .id(("menu-title", i))
@@ -822,12 +863,7 @@ fn render_rows(
                         let Some(cmd) = cmd.filter(|_| enabled) else {
                             return;
                         };
-                        this.menu = None;
-                        // 等選單關閉後才執行（§8.7）。
-                        cx.defer_in(window, move |this, window, cx| {
-                            this.run(cmd, target, window, cx)
-                        });
-                        cx.notify();
+                        this.run_from_menu(cmd, target, window, cx);
                     }),
                 );
             match e {
@@ -841,7 +877,12 @@ fn render_rows(
                             .absolute()
                             .left_full()
                             .top(px(-4.))
-                            .child(anchored().snap_to_window().child(menu_panel(rows))),
+                            // 最後才畫：子選單放不下而往左移、蓋到上層選單時，上層後面的列不會畫在它上面。
+                            .child(deferred(
+                                anchored()
+                                    .snap_to_window()
+                                    .child(menu_panel(rows).occlude()),
+                            )),
                     )
                     .into_any_element()
                 }
@@ -868,9 +909,18 @@ pub fn render_open(m: &OpenMenu, view: &MapView, cx: &mut Context<MapView>) -> i
     let rows = render_rows(m, &m.entries, None, cues, cx);
     let mut pos = m.pos;
     pos.x = pos.x.max(px(0.));
+    // 功能表列的選單開著時不蓋住功能表列：滑鼠移到別的標題要能直接換過去。
+    let top = if m.bar_index.is_some() {
+        super::MENU_BAR_H
+    } else {
+        0.0
+    };
     div()
         .absolute()
-        .size_full()
+        .top(px(top))
+        .left_0()
+        .right_0()
+        .bottom_0()
         .occlude()
         .on_mouse_down(
             MouseButton::Left,

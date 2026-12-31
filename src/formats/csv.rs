@@ -204,17 +204,17 @@ pub fn parse(text: &str, warn_header: bool) -> (Tree, Warnings) {
     (tree, warnings)
 }
 
-fn escape(cell: &str) -> String {
+fn escape(cell: &str, delimiter: char) -> String {
     let cell = cell.trim();
-    if cell.contains([',', '\n', '\r', '"']) {
+    if cell.contains([delimiter, '\n', '\r', '"']) {
         format!("\"{}\"", cell.replace('"', "\"\""))
     } else {
         cell.to_string()
     }
 }
 
-/// Expanded 寫法的文字（不含 BOM）。葉節點超過上限時回報錯誤。
-pub fn write(tree: &Tree) -> Result<String, String> {
+/// Expanded 寫法的表格：第一列是表頭，之後每個葉節點一列，每列欄數相同。葉節點超過上限時回報錯誤。
+pub fn table(tree: &Tree) -> Result<Vec<Vec<String>>, String> {
     let leaves = tree.leaves();
     if leaves.len() > MAX_PATHS {
         return Err(format!(
@@ -224,19 +224,37 @@ pub fn write(tree: &Tree) -> Result<String, String> {
         ));
     }
     let width = tree.height().max(1);
-    let mut out = String::new();
-    let header: Vec<String> = (1..=width).map(|i| format!("Level{i}")).collect();
-    out.push_str(&header.join(","));
-    out.push_str("\r\n");
+    let mut rows = vec![(1..=width).map(|i| format!("Level{i}")).collect()];
     for leaf in leaves {
-        let path = tree.path_names(leaf);
-        let cells: Vec<String> = (0..width)
-            .map(|i| path.get(i).map_or(String::new(), |n| escape(n)))
+        let mut row: Vec<String> = tree
+            .path_names(leaf)
+            .iter()
+            .map(|n| n.to_string())
             .collect();
-        out.push_str(&cells.join(","));
+        row.resize(width, String::new());
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// 表格的文字（不含 BOM），以 `delimiter`（`,` 或 Tab）分隔。
+pub fn join(rows: &[Vec<String>], delimiter: char) -> String {
+    let mut out = String::new();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            if i > 0 {
+                out.push(delimiter);
+            }
+            out.push_str(&escape(cell, delimiter));
+        }
         out.push_str("\r\n");
     }
-    Ok(out)
+    out
+}
+
+/// Expanded 寫法的 CSV 文字（不含 BOM）。
+pub fn write(tree: &Tree) -> Result<String, String> {
+    Ok(join(&table(tree)?, ','))
 }
 
 /// 把每個節點的路徑（不含子孫）加進一棵新樹（複製路徑，§5.4）。
@@ -313,6 +331,28 @@ mod tests {
         let (tree, w) = parse("\"A\nB\",C\n\nX,,Z", false);
         assert_eq!(shape(&tree, ROOT), "(A B(C),X)");
         assert!(w.list()[0].starts_with("第 4 列"), "{w:?}");
+    }
+
+    #[test]
+    fn table_joins_with_comma_or_tab() {
+        let mut t = Tree::new();
+        t.add_path(&["a,b", "say \"hi\""]);
+        t.add_path(&["c"]);
+        let rows = table(&t).unwrap();
+        assert_eq!(
+            rows,
+            [["Level1", "Level2"], ["a,b", "say \"hi\""], ["c", ""]]
+        );
+        assert_eq!(
+            join(&rows, ','),
+            "Level1,Level2\r\n\"a,b\",\"say \"\"hi\"\"\"\r\nc,\r\n"
+        );
+        // 逗號在 Tab 分隔時不必加引號，Tab 才要。
+        assert_eq!(
+            join(&rows, '\t'),
+            "Level1\tLevel2\r\na,b\t\"say \"\"hi\"\"\"\r\nc\t\r\n"
+        );
+        assert_eq!(join(&[vec!["x\ty".into()]], '\t'), "\"x\ty\"\r\n");
     }
 
     #[test]

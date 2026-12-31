@@ -287,6 +287,54 @@ impl MindMap {
         self.set_expanded(n, v);
     }
 
+    /// 統一展開或摺疊 `targets`（只有自己這一層，沒有子節點的略過）：
+    /// 只要有一個是收合的就全部展開，全部都展開時才全部摺疊。回傳有沒有做事。
+    pub fn toggle_fold(&mut self, targets: &[NodeId]) -> bool {
+        let targets: Vec<NodeId> = targets
+            .iter()
+            .copied()
+            .filter(|&n| self.doc.tree().has_children(n))
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+        let expand = targets.iter().any(|&n| !self.is_expanded(n));
+        for &n in &targets {
+            self.set_expanded(n, expand);
+        }
+        // 選取的節點被收進去時，改選收合的那個祖先（最外層的）。
+        if let Some(s) = self.selection().filter(|_| !expand) {
+            let tree = self.doc.tree();
+            let top = tree
+                .top_level(&targets)
+                .into_iter()
+                .find(|&t| tree.is_descendant_of(s, t));
+            if top.is_some() {
+                self.select(top);
+            }
+        }
+        true
+    }
+
+    /// 展開中的節點（存檔用）；沒有子節點的不算。
+    pub fn expanded_uids(&self) -> HashSet<Uid> {
+        let tree = self.doc.tree();
+        self.expanded
+            .iter()
+            .filter(|&&n| tree.contains(n) && tree.has_children(n))
+            .filter_map(|&n| tree.uid(n))
+            .collect()
+    }
+
+    /// 展開 `uids` 裡的節點（開檔用）。
+    pub fn expand_uids(&mut self, uids: &HashSet<Uid>) {
+        for n in self.doc.tree().descendants(ROOT) {
+            if self.doc.tree().uid(n).is_some_and(|u| uids.contains(&u)) {
+                self.set_expanded(n, true);
+            }
+        }
+    }
+
     /// 全部展開或摺疊：對每個目標與它所有非葉子孫。
     pub fn expand_all(&mut self, targets: &[NodeId], v: bool) {
         for &t in targets {
@@ -1321,6 +1369,50 @@ mod tests {
 
         // 沒有移動。
         assert_eq!(m.drop_nodes(&[d], d, &point(c, 0), false), None);
+    }
+
+    #[test]
+    fn toggle_fold_expands_mixed_first() {
+        let (mut m, [a, _, c, d, _, f, g, _]) = drag_map();
+        // 單一節點來回切換；沒有子節點的不動。
+        assert!(m.toggle_fold(&[c]) && !m.is_expanded(c));
+        assert!(m.toggle_fold(&[c]) && m.is_expanded(c));
+        assert!(!m.toggle_fold(&[a]) && !m.is_expanded(a));
+        // 有展開也有收合（A 沒有子節點，不算收合）：先全部展開，再全部摺疊。
+        m.set_expanded(f, false);
+        assert!(m.toggle_fold(&[a, d, f]));
+        assert!(m.is_expanded(d) && m.is_expanded(f));
+        m.select(Some(g));
+        assert!(m.toggle_fold(&[a, d, f]));
+        assert!(!m.is_expanded(d) && !m.is_expanded(f) && m.is_expanded(c));
+        // 選取的 G 被收進去：改選最外層收合的 D，而且 D 保持收合。
+        assert_eq!(m.selection(), Some(d));
+    }
+
+    #[test]
+    fn expanded_state_survives_save_and_open() {
+        use crate::formats::native;
+        let (mut m, [a, _, c, d, _, f, ..]) = drag_map();
+        m.set_expanded(d, false);
+        // 展開狀態的改變不算修改。
+        assert!(!m.doc.dirty);
+        // A 拿到子節點後又失去：留下的展開紀錄不寫出。
+        m.expanded.insert(a);
+        let text = native::write(m.doc.tree(), &m.expanded_uids());
+        let (tree, open, _) = native::read(&text).unwrap();
+        let mut back = MindMap::new(Document::from_tree(tree, None, UNTITLED.into(), None));
+        back.expand_uids(&open);
+        assert_eq!(back.expanded_uids(), m.expanded_uids());
+        let find = |n: NodeId| {
+            let t = back.doc.tree();
+            t.descendants(ROOT)
+                .into_iter()
+                .find(|&x| t.uid(x) == m.doc.tree().uid(n))
+                .unwrap()
+        };
+        assert!(back.is_expanded(find(c)) && !back.is_expanded(find(d)));
+        // 收合的節點底下，展開狀態也留著。
+        assert!(back.is_expanded(find(f)) && !back.is_expanded(find(a)));
     }
 
     #[test]

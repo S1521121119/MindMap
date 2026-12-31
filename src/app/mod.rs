@@ -190,6 +190,9 @@ pub struct MapView {
     line_height: f32,
     hover_node: bool,
     overlay: Option<files::Overlay>,
+    /// 匯出視窗正在顯示「複製成功」；數字是第幾次複製，讓舊的計時器不會提早關掉新的提示。
+    copied: Option<u64>,
+    copy_count: u64,
     /// 正在小地圖上按住拖曳。
     minimap_drag: bool,
     /// `Alt` 鍵的狀態（功能表便捷鍵底線、單按 `Alt` 待命）。
@@ -212,6 +215,8 @@ impl MapView {
             line_height: (FONT_PX * 1.2).ceil(),
             hover_node: false,
             overlay: None,
+            copied: None,
+            copy_count: 0,
             minimap_drag: false,
             alt: menu::AltState::Idle,
         };
@@ -683,9 +688,9 @@ impl MapView {
         }
     }
 
-    /// 切換待辦狀態／節點樣式的對象：target 在多選裡（或沒有 target 而有多選）時是全部多選
+    /// 切換待辦狀態／節點樣式／展開的對象：target 在多選裡（或沒有 target 而有多選）時是全部多選
     /// （不只頂層，推算父節點和它的子節點可以一起選），否則是 target 或選取節點。
-    pub(super) fn task_objects(&self, target: Option<NodeId>) -> Vec<NodeId> {
+    pub(super) fn marked_objects(&self, target: Option<NodeId>) -> Vec<NodeId> {
         let marks = self.map.marks();
         match target {
             Some(t) if self.map.is_marked(t) => marks,
@@ -693,6 +698,26 @@ impl MapView {
             None if !marks.is_empty() => marks,
             None => self.map.selection().into_iter().collect(),
         }
+    }
+
+    /// 執行選單項目：一般指令等選單關閉後才執行（§8.7）；切換篩選的項目不關選單。
+    fn run_from_menu(
+        &mut self,
+        cmd: Cmd,
+        target: Option<NodeId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let menu = self.menu.take();
+        if cmd.keeps_menu_open() {
+            self.run(cmd, target, window, cx);
+            self.menu = menu.map(|m| m.refreshed(self, cx));
+        } else {
+            cx.defer_in(window, move |this, window, cx| {
+                this.run(cmd, target, window, cx)
+            });
+        }
+        cx.notify();
     }
 
     pub fn run(
@@ -710,7 +735,7 @@ impl MapView {
         self.ensure_layout(window);
         match cmd {
             Cmd::New => self.confirm_unsaved(window, cx, |this, window, cx| {
-                this.load_document(Document::new_blank(), window, cx);
+                this.load_document(Document::new_blank(), &HashSet::new(), window, cx);
             }),
             Cmd::Open => self.open_dialog(window, cx),
             Cmd::Save => self.save(false, window, cx, |_, _, _, _| {}),
@@ -730,6 +755,10 @@ impl MapView {
             Cmd::ExportText => self.export_text(None, window, cx),
             Cmd::ExportImage => self.export_image(true, None, window, cx),
             Cmd::ExportHtml => self.export_html(None, window, cx),
+            Cmd::ExportTreeText => {
+                let part = Some(self.objects(target)).filter(|n| !n.is_empty());
+                self.export_text(part, window, cx);
+            }
             Cmd::ExportSelection(kind) => {
                 let part = Some(self.objects(target)).filter(|n| !n.is_empty());
                 if part.is_some() {
@@ -860,7 +889,7 @@ impl MapView {
                 }
             }
             Cmd::ToggleTask | Cmd::ToggleKind => {
-                let nodes = self.task_objects(target);
+                let nodes = self.marked_objects(target);
                 let doc = &mut self.map.doc;
                 let e = if cmd == Cmd::ToggleTask {
                     doc.toggle_task(&nodes)
@@ -889,6 +918,13 @@ impl MapView {
             Cmd::DeleteDoc => {
                 if let Some(n) = self.subject(target) {
                     self.delete_doc(n, window, cx);
+                }
+            }
+            Cmd::ToggleFold => {
+                self.map.reset_digits();
+                let targets = self.marked_objects(target);
+                if self.map.toggle_fold(&targets) {
+                    self.after_select(window, cx);
                 }
             }
             Cmd::ExpandAll | Cmd::CollapseAll => {
@@ -1697,12 +1733,9 @@ impl MapView {
                 _ => {}
             }
             if let Some(cmd) = run
-                && let Some(open) = self.menu.take()
+                && let Some(target) = self.menu.as_ref().map(|m| m.target)
             {
-                let target = open.target;
-                cx.defer_in(window, move |this, window, cx| {
-                    this.run(cmd, target, window, cx)
-                });
+                self.run_from_menu(cmd, target, window, cx);
             }
             cx.notify();
             return;
@@ -1729,8 +1762,8 @@ impl MapView {
         if !self.focus.is_focused(window) {
             return;
         }
-        // 按住空白鍵的自動重複不算：預覽關掉後不會馬上又打開。
-        if key == "space" && !m.modified() && e.is_held {
+        // 按住空白鍵或 F 的自動重複不算：預覽關掉後不會馬上又打開，展開不會一直閃。
+        if matches!(key, "space" | "f") && !m.modified() && e.is_held {
             cx.stop_propagation();
             return;
         }
@@ -1886,9 +1919,11 @@ impl MapView {
             ("delete", false, false, false) => Some(Cmd::Delete),
             ("delete", true, false, false) => Some(Cmd::DeleteDoc),
             ("f2", false, false, false) => Some(Cmd::Rename),
+            ("f3", false, false, false) => Some(Cmd::ExportTreeText),
             ("i", true, false, false) => Some(Cmd::InsertAfter),
             ("i", true, true, false) => Some(Cmd::InsertBefore),
             ("g", true, false, false) => Some(Cmd::Group),
+            ("f", false, false, false) => Some(Cmd::ToggleFold),
             ("t", true, false, false) => Some(Cmd::ToggleTask),
             ("t", true, true, false) => Some(Cmd::ToggleKind),
             ("enter", false, true, false) => Some(Cmd::InsertBefore),
