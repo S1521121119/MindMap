@@ -1,6 +1,6 @@
 //! 單一 Document（§2.3、§3.4～§3.6、§4.4、§6.1）：樹 + 歷史 + 選取，所有改樹的動作都在這裡。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::history::{History, MoveRec, Step, TaskChange};
@@ -315,6 +315,54 @@ impl Document {
         self.tree.rename(node, new.clone());
         self.history.record(Step::Rename { node, old, new });
         Some(self.edited(EditAction::Rename, vec![node], Some(node)))
+    }
+
+    /// 一次改好幾個名稱，復原也是一步，選取不變。同一層撞名時依 [`Tree::unique_child_name`] 的規則編號。
+    /// 第二個值是名稱無效而略過的個數。
+    pub fn rename_many(&mut self, names: &[(NodeId, String)]) -> (Option<TreeEdited>, usize) {
+        let mut invalid = 0;
+        let mut wanted: Vec<(NodeId, String)> = Vec::new();
+        for (n, name) in names.iter().filter(|(n, _)| self.tree.contains(*n)) {
+            match validate_name(name) {
+                Ok(name) if name != self.tree.name(*n) => wanted.push((*n, name)),
+                Ok(_) => {}
+                Err(_) => invalid += 1,
+            }
+        }
+        if wanted.is_empty() {
+            return (None, invalid);
+        }
+        let changing: HashSet<NodeId> = wanted.iter().map(|w| w.0).collect();
+        // 每個父節點底下不改名的名稱先佔住，再依序分配。
+        let mut taken: HashMap<NodeId, HashSet<String>> = HashMap::new();
+        let mut recs = Vec::new();
+        for (n, name) in wanted {
+            let Some(parent) = self.tree.parent(n) else {
+                continue;
+            };
+            let used = taken.entry(parent).or_insert_with(|| {
+                let fixed = self.tree.children(parent).iter();
+                fixed
+                    .filter(|c| !changing.contains(c))
+                    .map(|&c| self.tree.name(c).to_string())
+                    .collect()
+            });
+            let new = std::iter::once(name.clone())
+                .chain((2..).map(|i| format!("{name} - {i}")))
+                .find(|c| !used.contains(c))
+                .unwrap_or_default();
+            used.insert(new.clone());
+            recs.push((n, self.tree.name(n).to_string(), new));
+        }
+        self.tree
+            .rename_all(recs.iter().map(|(n, _, new)| (*n, new.as_str())));
+        let nodes = recs.iter().map(|r| r.0).collect();
+        self.history.record(Step::RenameAll(recs));
+        let selection = self.selection;
+        (
+            Some(self.edited(EditAction::Rename, nodes, selection)),
+            invalid,
+        )
     }
 
     /// 依序把每個來源的複本插在 `position`、`position+1`…；回傳 uid 對照。
@@ -654,6 +702,34 @@ fn track(tree: &mut Tree, changes: &mut Vec<TaskChange>, node: NodeId, after: Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_many_is_one_step_and_keeps_names_unique() {
+        let mut t = Tree::new();
+        let ids: Vec<NodeId> = ["a", "aa", "x", "bad"]
+            .iter()
+            .map(|n| t.add_path(&["R", n]).unwrap())
+            .collect();
+        let mut d = Document::new_blank();
+        d.tree = t;
+        let names = |d: &Document| -> Vec<String> {
+            ids.iter().map(|&n| d.tree.name(n).to_string()).collect()
+        };
+        // a → aa、aa → aaaa：舊的 aa 讓出來，不必編號；x 也變成 aa 才要編號。
+        let to = ["aa", "aaaa", "aa", " | "].map(str::to_string);
+        let list: Vec<_> = ids.iter().copied().zip(to).collect();
+        let (edit, invalid) = d.rename_many(&list);
+        assert_eq!((edit.unwrap().nodes.len(), invalid), (3, 1));
+        assert_eq!(names(&d), ["aa", "aaaa", "aa - 2", "bad"]);
+        d.undo();
+        assert_eq!(names(&d), ["a", "aa", "x", "bad"]);
+        assert!(!d.can_undo());
+        d.redo();
+        assert_eq!(names(&d), ["aa", "aaaa", "aa - 2", "bad"]);
+        let parent = d.tree.parent(ids[0]).unwrap();
+        assert_eq!(d.tree.child_by_name(parent, "aa"), Some(ids[0]));
+        assert_eq!(d.tree.child_by_name(parent, "a"), None);
+    }
 
     /// §14.5 的測試樹。
     fn test_doc() -> (Document, [NodeId; 6]) {

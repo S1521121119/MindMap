@@ -484,6 +484,20 @@ impl Tree {
         p.by_name.insert(name, id);
     }
 
+    /// 一次改好幾個名稱：同一層的名稱可以互換。呼叫端已確認改完之後不重複。
+    pub fn rename_all<'a>(&mut self, names: impl Iterator<Item = (NodeId, &'a str)> + Clone) {
+        for (id, _) in names.clone() {
+            let parent = self.parent(id).expect("rename 需要父節點");
+            let old = std::mem::take(&mut self.node_mut(id).name);
+            self.node_mut(parent).by_name.remove(&old);
+        }
+        for (id, name) in names {
+            let parent = self.parent(id).expect("rename 需要父節點");
+            self.node_mut(id).name = name.to_string();
+            self.node_mut(parent).by_name.insert(name.to_string(), id);
+        }
+    }
+
     // ---- 子樹快照與複製 ----
 
     pub fn snapshot(&self, id: NodeId) -> Subtree {

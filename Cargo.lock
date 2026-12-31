@@ -3145,6 +3145,8 @@ dependencies = [
  "gpui-kit",
  "mermaid-rs-renderer",
  "pulldown-cmark",
+ "raw-window-handle",
+ "regex",
  "resvg",
  "rfd",
  "serde_json",

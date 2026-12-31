@@ -9,6 +9,7 @@ mod formats;
 mod history;
 mod interaction;
 mod layout;
+mod search;
 mod tree;
 
 fn main() {

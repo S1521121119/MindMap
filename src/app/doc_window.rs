@@ -4,13 +4,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui_kit::base::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::base::text::{TextView, TextViewState, TextViewStyle};
+use gpui_kit::base::text::{RangeHighlight, TextView, TextViewState, TextViewStyle};
 use gpui_kit::*;
 
 use super::files::{Overlay, SAVED, always_scrollbar, dialog_button};
-use super::{MapView, html_export, paint};
+use super::{MapView, html_export, paint, search_list};
 use crate::docs::{self, DocText};
 use crate::formats::html::markdown::is_local;
+use crate::search;
 use crate::tree::NodeId;
 
 type Then = Box<dyn FnOnce(&mut MapView, &mut Window, &mut Context<MapView>)>;
@@ -25,6 +26,11 @@ pub struct DocWindow {
     /// 有值就是預覽模式。
     preview: Option<Entity<TextViewState>>,
     dirty: bool,
+    /// 搜尋中開啟時，第幾處符合的文字是目前這一個；捲到那裡之後 `found_shown` 為 true。
+    found: usize,
+    found_shown: bool,
+    /// 等預覽解析完再上色。
+    _found_sub: Option<Subscription>,
     _sub: Option<Subscription>,
 }
 
@@ -113,6 +119,9 @@ impl MapView {
             input: None,
             preview: None,
             dirty: false,
+            found: 0,
+            found_shown: false,
+            _found_sub: None,
             _sub: None,
         }));
     }
@@ -124,10 +133,24 @@ impl MapView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.preview_doc_at(node, 0, window, cx);
+    }
+
+    /// 預覽節點文件；搜尋中會捲到第 `found` 處符合的文字。
+    pub(super) fn preview_doc_at(
+        &mut self,
+        node: NodeId,
+        found: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.has_doc(node)
             && let Some(file) = self.read_node_doc(node, "預覽文件", window, cx)
         {
             self.show_doc(node, file);
+            if let Some(d) = self.doc_window_mut() {
+                d.found = found;
+            }
             self.show_preview(window, cx);
         }
     }
@@ -175,7 +198,53 @@ impl MapView {
         // 這裡就開始解析，不等到下一次繪製。
         d.preview = Some(cx.new(|cx| TextViewState::markdown(&text, cx)));
         window.focus(&self.focus, cx);
+        self.mark_found(cx);
         cx.notify();
+    }
+
+    /// 搜尋文件內容時，把預覽裡符合的文字上色，第一次顯示時捲到目前這一處。
+    fn mark_found(&mut self, cx: &mut Context<Self>) {
+        let Some(re) = self.search_doc_pattern() else {
+            return;
+        };
+        let Some(d) = self.doc_window_mut() else {
+            return;
+        };
+        let Some(state) = d.preview.clone() else {
+            return;
+        };
+        let text = d.text(cx);
+        let (current, reveal) = (d.found, !d.found_shown);
+        let done = state.update(cx, |view, cx| {
+            let shown = view.rendered_text();
+            // 長文件在背景解析，還沒好就等下一次通知。
+            if shown.source() != text {
+                return false;
+            }
+            let (back, current_back) = search_list::preview_colors();
+            // 只出現在原始碼的文字（例如連結的網址）在預覽裡沒有對應的位置。
+            let marks: Vec<_> = search::doc_matches(&re, &text)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, r)| Some((i, shown.range_for_source(r)?)))
+                .collect();
+            let _ = view.set_range_highlights(
+                marks.iter().map(|(i, r)| {
+                    let color = if *i == current { current_back } else { back };
+                    RangeHighlight::new(r.clone(), color)
+                }),
+                cx,
+            );
+            if reveal && let Some((_, r)) = marks.iter().find(|(i, _)| *i >= current) {
+                let _ = view.reveal_range(r.clone(), cx);
+            }
+            true
+        });
+        let sub = (!done).then(|| cx.observe(&state, |this, _, cx| this.mark_found(cx)));
+        if let Some(d) = self.doc_window_mut() {
+            d.found_shown |= done;
+            d._found_sub = sub;
+        }
     }
 
     fn show_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -314,9 +383,11 @@ impl MapView {
             d.file.text = text;
             d.dirty = false;
         }
+        self.forget_search_docs();
         if self.map.docs.insert(uid) {
             self.relayout(window);
         }
+        self.refresh_search();
         self.show_notice(SAVED, cx);
         true
     }

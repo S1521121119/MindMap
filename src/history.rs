@@ -40,6 +40,8 @@ pub enum Step {
         old: String,
         new: String,
     },
+    /// 一次改好幾個名稱：節點、舊名稱、新名稱。
+    RenameAll(Vec<(NodeId, String, String)>),
     Move(Vec<MoveRec>),
     Wrap {
         group: NodeId,
@@ -122,6 +124,20 @@ impl Step {
                 Applied {
                     focus: Some(*node),
                     nodes: vec![*node],
+                    tree_changed: true,
+                    clears_selection: false,
+                    secondary: false,
+                }
+            }
+            Step::RenameAll(recs) => {
+                tree.rename_all(
+                    recs.iter()
+                        .map(|(n, old, new)| (*n, if undo { old } else { new }.as_str())),
+                );
+                let nodes: Vec<NodeId> = recs.iter().map(|r| r.0).collect();
+                Applied {
+                    focus: nodes.first().copied(),
+                    nodes,
                     tree_changed: true,
                     clears_selection: false,
                     secondary: false,

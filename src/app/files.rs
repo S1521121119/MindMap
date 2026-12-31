@@ -1204,7 +1204,13 @@ impl MapView {
 
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.overlay.take().is_some() {
-            window.focus(&self.focus, cx);
+            // 從搜尋結果清單開啟的預覽，關掉後回到清單。
+            let list = self.search.as_mut().and_then(|s| {
+                let back = std::mem::take(&mut s.list.back);
+                (back && s.list.open).then_some(&s.list)
+            });
+            let focus = list.map_or(&self.focus, |l| &l.focus);
+            window.focus(focus, cx);
             cx.notify();
             return true;
         }

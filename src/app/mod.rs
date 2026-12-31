@@ -2,14 +2,19 @@
 
 mod doc_window;
 mod files;
+mod find_history;
+mod find_window;
+mod finder;
 mod html_export;
 mod image;
 mod ime;
 mod markdown_export;
 mod menu;
 mod minimap;
+mod owned_window;
 mod paint;
 mod recent;
+mod search_list;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -70,6 +75,14 @@ pub fn run() {
             KeyBinding::new("escape", CancelEdit, Some(EDIT_INPUT)),
             KeyBinding::new("tab", TabKey, Some(EDIT_INPUT)),
             KeyBinding::new("shift-tab", ShiftTabKey, Some(EDIT_INPUT)),
+            KeyBinding::new("tab", TabKey, Some(find_window::CONTEXT)),
+            KeyBinding::new("shift-tab", ShiftTabKey, Some(find_window::CONTEXT)),
+            KeyBinding::new("up", find_window::FindUp, Some(find_window::CONTEXT)),
+            KeyBinding::new("down", find_window::FindDown, Some(find_window::CONTEXT)),
+            KeyBinding::new("tab", TabKey, Some(find_window::INPUT)),
+            KeyBinding::new("shift-tab", ShiftTabKey, Some(find_window::INPUT)),
+            KeyBinding::new("up", find_window::FindUp, Some(find_window::INPUT)),
+            KeyBinding::new("down", find_window::FindDown, Some(find_window::INPUT)),
         ]);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -160,6 +173,10 @@ enum Gesture {
         pos: Point<Pixels>,
         zoomed: bool,
     },
+    /// 拖曳搜尋結果清單的上緣；`start` 是按下時的游標高度與清單高度。
+    ResizeList {
+        start: (f32, f32),
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -191,6 +208,7 @@ pub struct MapView {
     line_height: f32,
     hover_node: bool,
     overlay: Option<files::Overlay>,
+    search: Option<finder::Finder>,
     /// 正在顯示的成功提示（「複製成功」「存檔成功」）；數字是第幾次提示，讓舊的計時器不會提早關掉新的。
     notice: Option<(u64, &'static str)>,
     notice_count: u64,
@@ -216,6 +234,7 @@ impl MapView {
             line_height: (FONT_PX * 1.2).ceil(),
             hover_node: false,
             overlay: None,
+            search: None,
             notice: None,
             notice_count: 0,
             minimap_drag: false,
@@ -224,7 +243,13 @@ impl MapView {
         let entity = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             entity
-                .update(cx, |this, cx| this.request_close(window, cx))
+                .update(cx, |this, cx| {
+                    let close = this.request_close(window, cx);
+                    if close {
+                        this.close_find_window(cx);
+                    }
+                    close
+                })
                 .unwrap_or(true)
         });
         cx.observe_window_activation(window, |this, window, cx| {
@@ -271,6 +296,7 @@ impl MapView {
         self.map
             .relayout(&mut |s: &str| Self::text_width(window, s), self.line_height);
         self.needs_layout = false;
+        self.refresh_search();
         // 編輯對象不再畫在圖上時中止編輯。
         if let Some(s) = &self.edit
             && self.edit_rect(&s.kind).is_none()
@@ -330,7 +356,8 @@ impl MapView {
             }
         };
         let center = self.center_offset();
-        self.origin = (clamp(x, gw, vw), clamp(y + center, gh, vh) - center);
+        let top = clamp(y + center, gh, vh);
+        self.origin = (clamp(x, gw, vw), top - center);
     }
 
     fn clamp_origin(&mut self) {
@@ -410,6 +437,7 @@ impl MapView {
             self.map.docs = found;
             self.needs_layout = true;
         }
+        self.forget_search_docs();
     }
 
     /// 改樹之後：多選規則、待剪下失效、重排、捲動、標題。
@@ -805,6 +833,8 @@ impl MapView {
                 self.after_edit(e, window, cx);
             }
             Cmd::Delete => self.delete(target, window, cx),
+            Cmd::Find => self.show_search(find_window::Mode::Find, window, cx),
+            Cmd::Replace => self.show_search(find_window::Mode::Replace, window, cx),
             Cmd::SelectAll => {
                 self.map.select_all();
                 cx.notify();
@@ -1180,6 +1210,7 @@ impl MapView {
         let report = docs::copy_for_paste(src.as_deref(), self.docs_dir().as_deref(), map);
         if !report.copied.is_empty() {
             self.map.docs.extend(report.copied.iter().copied());
+            self.forget_search_docs();
             self.relayout(window);
             cx.notify();
         }
@@ -1256,6 +1287,7 @@ impl MapView {
                 match docs::delete_doc(&dir, uid) {
                     Ok(()) => {
                         this.map.docs.remove(&uid);
+                        this.forget_search_docs();
                         this.relayout(window);
                         cx.notify();
                     }
@@ -1434,6 +1466,14 @@ impl MapView {
                 } else {
                     self.gesture = Gesture::RightPress { pos, zoomed };
                 }
+            }
+            Gesture::ResizeList { start } => {
+                // 在視窗外放開而沒收到放開事件：到此為止。
+                if e.pressed_button == Some(MouseButton::Left) {
+                    self.gesture = Gesture::ResizeList { start };
+                    self.resize_list(start, f32::from(e.position.y));
+                }
+                cx.notify();
             }
             other => {
                 self.gesture = other;
@@ -1764,6 +1804,15 @@ impl MapView {
             }
             return;
         }
+        if self.search_list_has_focus(window) {
+            if !m.modified()
+                && (key == "escape" && self.close_search_list(window, cx)
+                    || self.search_list_key(key, window, cx))
+            {
+                cx.stop_propagation();
+            }
+            return;
+        }
         if !self.focus.is_focused(window) {
             return;
         }
@@ -1896,6 +1945,9 @@ impl MapView {
                 self.last_clip = None;
                 self.relayout(window);
                 cx.notify();
+                return true;
+            }
+            if self.escape_search(window, cx) {
                 return true;
             }
             let did = self.map.clear_selection();
@@ -2037,9 +2089,16 @@ impl MapView {
         self.after_select(window, cx);
     }
 
-    fn on_tab(&mut self, _shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // 視窗蓋著時不能動到後面的心智圖。
         if self.overlay.is_some() {
+            return;
+        }
+        // 結果清單沒有別的地方可以停：回到尋找視窗，沒開就回到畫布。
+        if self.search_list_has_focus(window) {
+            if !self.focus_find_window(cx) {
+                window.focus(&self.focus, cx);
+            }
             return;
         }
         if self.edit.is_some() {
@@ -2141,6 +2200,8 @@ fn app_shortcut(key: &str, m: Modifiers) -> Option<Cmd> {
     let (c, s, a) = (m.control, m.shift, m.alt);
     Some(match (key, c, s, a) {
         ("n", true, false, false) => Cmd::New,
+        ("f", true, false, false) => Cmd::Find,
+        ("h", true, false, false) => Cmd::Replace,
         ("o", true, false, false) => Cmd::Open,
         ("s", true, false, false) => Cmd::Save,
         ("s", true, true, false) => Cmd::SaveAs,
@@ -2187,10 +2248,12 @@ impl Render for MapView {
             _ => None,
         };
         let marks: HashSet<NodeId> = self.map.mark_set().clone();
+        let search = self.search_paint();
         let cursor = match &self.gesture {
             Gesture::Drag(d) if !d.active => CursorStyle::OperationNotAllowed,
             Gesture::Drag(_) => CursorStyle::PointingHand,
             Gesture::Pan { .. } => CursorStyle::ResizeUpRightDownLeft,
+            Gesture::ResizeList { .. } => CursorStyle::ResizeUpDown,
             _ if self.hover_node => CursorStyle::PointingHand,
             _ => CursorStyle::Arrow,
         };
@@ -2210,6 +2273,7 @@ impl Render for MapView {
                         marks: &marks,
                         marquee,
                         drag: drag.as_ref(),
+                        search: search.as_ref(),
                     };
                     paint::paint(&input, window, cx);
                 });
@@ -2350,9 +2414,9 @@ impl Render for MapView {
             .font_family("Microsoft JhengHei UI")
             .key_context(CONTEXT)
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &TabKey, window, cx| this.on_tab(false, window, cx)))
+            .on_action(cx.listener(|this, _: &TabKey, window, cx| this.on_tab(window, cx)))
             .on_action(
-                cx.listener(|this, _: &ShiftTabKey, window, cx| this.on_tab(true, window, cx)),
+                cx.listener(|this, _: &ShiftTabKey, window, cx| this.on_tab(window, cx)),
             )
             .on_action(cx.listener(|this, _: &CommitEdit, window, cx| {
                 this.commit_edit(true, window, cx);
@@ -2381,6 +2445,7 @@ impl Render for MapView {
             }))
             .child(menu::menu_bar(self, cx))
             .child(canvas_area)
+            .children(self.render_search_list(window, cx))
             .child(status);
         if let Some(o) = self.render_overlay(cx) {
             root = root.child(o);

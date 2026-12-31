@@ -41,6 +41,9 @@ pub enum Cmd {
     Reorder(Reorder),
     Delete,
     SelectAll,
+    /// 開啟尋找視窗，`Replace` 是取代。
+    Find,
+    Replace,
     InsertAfter,
     InsertBefore,
     InsertChild,
@@ -355,6 +358,8 @@ impl OpenMenu {
                 ),
                 item("刪除(&D)", "Del", has_target, Cmd::Delete),
                 item("全選(&A)", "Ctrl+A", true, Cmd::SelectAll),
+                item("尋找(&F)...", "Ctrl+F", true, Cmd::Find),
+                item("取代(&H)...", "Ctrl+H", true, Cmd::Replace),
                 Entry::Sep,
                 item(
                     "插入(&I)",

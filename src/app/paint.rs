@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use gpui_kit::*;
 
+use super::finder::{SearchPaint, hit_color};
 use crate::interaction::DropPoint;
 use crate::layout::{BoxKind, LBox, Layout, Rect};
 use crate::tree::{NodeId, TaskState};
@@ -142,6 +143,7 @@ pub struct PaintInput<'a> {
     pub marks: &'a HashSet<NodeId>,
     pub marquee: Option<Rect>,
     pub drag: Option<&'a DragPaint>,
+    pub search: Option<&'a SearchPaint>,
 }
 
 /// 拖曳中的畫面。
@@ -188,7 +190,7 @@ pub fn paint(input: &PaintInput, window: &mut Window, cx: &mut App) {
             .iter()
             .filter(|b| b.translucent() == pass_translucent && !left(b))
         {
-            paint_box(b, layout, o, 1.0, window, cx);
+            paint_box(b, layout, o, 1.0, input.search, window, cx);
         }
     }
 
@@ -228,7 +230,7 @@ pub fn paint(input: &PaintInput, window: &mut Window, cx: &mut App) {
             }
         }
         for b in layout.boxes.iter().filter(|b| dragged(b)) {
-            paint_box(b, layout, d.origin, DRAG_OPACITY, window, cx);
+            paint_box(b, layout, d.origin, DRAG_OPACITY, input.search, window, cx);
             if marked(b) && !d.copy {
                 paint_mark(b.rect, d.origin, window);
             }
@@ -291,6 +293,7 @@ fn paint_box(
     layout: &Layout,
     o: Point<Pixels>,
     alpha: f32,
+    search: Option<&SearchPaint>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -347,8 +350,21 @@ fn paint_box(
     } else {
         text
     };
+    let found = b
+        .node
+        .zip(search)
+        .and_then(|(n, search)| search.of(n, &b.lines));
     for (i, l) in b.lines.iter().enumerate() {
         let line = shape_styled(l, font_px, name_color, done, window);
+        if let Some((ranges, current)) = &found {
+            let back = hit_color(*current);
+            for r in &ranges[i] {
+                let (from, to) = (line.x_for_index(r.start), line.x_for_index(r.end));
+                let at = point(o.x + px(b.name_x) + from, o.y + px(b.line_top(i, layout)));
+                let area = Bounds::new(at, size(to - from, line_h));
+                window.paint_quad(fill(area, back.opacity(alpha)));
+            }
+        }
         let _ = line.paint(
             point(o.x + px(b.name_x), o.y + px(b.line_top(i, layout))),
             line_h,
@@ -397,8 +413,10 @@ fn paint_box(
         paper.line_to(point(o.x + px(d.right()), o.y + px(d.bottom())));
         paper.line_to(point(o.x + px(d.x), o.y + px(d.bottom())));
         paper.close();
+        // 文件內容符合搜尋時，圖示填上同樣的底色。
+        let found = b.node.zip(search).and_then(|(n, s)| s.doc_icon(n));
         if let Ok(p) = paper.build() {
-            window.paint_path(p, paper_color);
+            window.paint_path(p, found.map_or(paper_color, |c| c.opacity(alpha)));
         }
         let mut outline = PathBuilder::stroke(px(1.0));
         outline.move_to(point(o.x + px(d.x), o.y + px(d.y)));
