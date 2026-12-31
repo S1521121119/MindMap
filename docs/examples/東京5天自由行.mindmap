@@ -1,0 +1,173 @@
+{
+  "format": "mindmap",
+  "version": 1,
+  "nodes": [
+    {
+      "name": "東京 5 天自由行",
+      "uid": "896e7ec91bb640c0aa232629270b727b",
+      "children": [
+        {
+          "name": "出發前",
+          "uid": "fb28b3bac8224fcb964e7726e8a68cf4",
+          "type": "on-going",
+          "children": [
+            {
+              "name": "訂機票",
+              "uid": "4c6968ad0e314f38b3c7595a8cbdd5e9",
+              "type": "done"
+            },
+            {
+              "name": "訂飯店",
+              "uid": "5bcdfacd4a1a445aa097256ad2774331",
+              "type": "done"
+            },
+            {
+              "name": "選網卡",
+              "uid": "1a0b4681952f4b1f816e64fd87b478dd",
+              "type": "on-going"
+            },
+            {
+              "name": "換日幣",
+              "uid": "04f4a408d61b4751b74f68dd8464435b",
+              "type": "to-do"
+            },
+            {
+              "name": "填入境資料",
+              "uid": "994ced687c3f4878bffa128e2f0aa788",
+              "type": "to-do"
+            }
+          ],
+          "expanded": true
+        },
+        {
+          "name": "每天去哪",
+          "uid": "979ddf274df14e43a7411deeda4a51cd",
+          "children": [
+            {
+              "name": "Day 1 淺草",
+              "uid": "4ca7795a04f4402b8aaf1177028304b4",
+              "children": [
+                {
+                  "name": "雷門",
+                  "uid": "e8af869afe244b049acede34bc0a32b0"
+                },
+                {
+                  "name": "晴空塔看夜景",
+                  "uid": "ade8e70b0e1b4094a82e618edb851ed6"
+                }
+              ],
+              "expanded": true
+            },
+            {
+              "name": "Day 2 迪士尼",
+              "uid": "7e37eafba16a4679ba5fcb5e605246e6",
+              "children": [
+                {
+                  "name": "先排想玩的設施",
+                  "uid": "7e26bd6f12bb4726ad9985eb26ae3224"
+                }
+              ],
+              "expanded": true
+            },
+            {
+              "name": "Day 3 澀谷",
+              "uid": "047c04058cb44897a9132f64229babe9",
+              "children": [
+                {
+                  "name": "明治神宮",
+                  "uid": "09ceb953ec564e53a92a173d3782798d"
+                },
+                {
+                  "name": "逛街買東西",
+                  "uid": "07e19cebdb3f48afaa7d4e31131d34fa"
+                }
+              ],
+              "expanded": true
+            },
+            {
+              "name": "Day 4 鎌倉",
+              "uid": "e735ca73637c49ca95f2a869046eb13d",
+              "children": [
+                {
+                  "name": "鎌倉大佛",
+                  "uid": "834ba399cfef4df79a8e400b12197498"
+                },
+                {
+                  "name": "江之島看海",
+                  "uid": "787a9a12477547adba95d8cdb093a73e"
+                }
+              ],
+              "expanded": true
+            },
+            {
+              "name": "Day 5 回家",
+              "uid": "a217390e0de5445cacf79053c522bb72",
+              "children": [
+                {
+                  "name": "機場買伴手禮",
+                  "uid": "f2055ff85e47464eae1770694e49e900"
+                }
+              ],
+              "expanded": true
+            }
+          ],
+          "expanded": true
+        },
+        {
+          "name": "一定要吃",
+          "uid": "74cd115d3d984f4c9a911372b7b9e8f0",
+          "children": [
+            {
+              "name": "壽司",
+              "uid": "d2355ceeb95b4c14bca0aeccafe290cf"
+            },
+            {
+              "name": "拉麵",
+              "uid": "1e08d415d3694d0183923c642d0738e3"
+            },
+            {
+              "name": "燒肉",
+              "uid": "39b7513596af456a94b049fce4166b7f"
+            }
+          ],
+          "expanded": true
+        },
+        {
+          "name": "預算 4 萬",
+          "uid": "12d99b6ea77c4fc28172ac2937941c20",
+          "children": [
+            {
+              "name": "機票住宿 2 萬 5",
+              "uid": "a328662608f14a13a3d008a00acfa9ea"
+            },
+            {
+              "name": "吃喝玩樂 1 萬",
+              "uid": "187615b56deb492e8caa515522abb71a"
+            },
+            {
+              "name": "預備金 5 千",
+              "uid": "4d778abbfe9b4efab610b3cede637227"
+            }
+          ],
+          "expanded": true
+        },
+        {
+          "name": "下雨怎麼辦",
+          "uid": "137b3b07455f4b1ca883ff570c85e020",
+          "children": [
+            {
+              "name": "逛美術館",
+              "uid": "bcfdb28e8d0b4c42aa8a1f708ace946b"
+            },
+            {
+              "name": "東京車站地下街",
+              "uid": "985fc79383914bc39750000b7f38b5fc"
+            }
+          ],
+          "expanded": true
+        }
+      ],
+      "expanded": true
+    }
+  ]
+}

@@ -10,6 +10,16 @@
 
 到 [Releases](https://github.com/S1521121119/MindMap/releases) 下載 `mind_map.exe`，不用安裝就能直接執行。執行檔已經靜態連結 C 執行階段，乾淨的 Windows 10/11 也不必另外安裝 VC++ 可轉散發套件。
 
+### 第一次開啟出現「Windows 已保護您的電腦」？
+
+這是因為程式還沒有數位簽章，Windows 認不出發行者。請先確認檔案是從本專案的 Releases 下載的，再依下面兩步開啟（截圖是英文版 Windows，中文版的位置相同）：
+
+| 1. 按「其他資訊」（More info） | 2. 按「仍要執行」（Run anyway） |
+| :---: | :---: |
+| ![Windows 警告，還沒展開](docs/images/smartscreen-1.png) | ![展開後出現仍要執行](docs/images/smartscreen-2.png) |
+
+Releases 頁面的檔案旁邊列有 SHA-256，可以用 PowerShell 的 `Get-FileHash mind_map.exe` 核對。
+
 ## 功能
 
 - **心智圖畫布**：自動排版，名稱太長時自動換行。支援縮放（20%～500%）、平移、展開與收合，右下角有小地圖。
@@ -115,3 +125,7 @@ cargo build --release
 ```powershell
 mind_map.exe plan.mindmap
 ```
+
+## 授權
+
+本專案採用 [MIT 授權](LICENSE)。
