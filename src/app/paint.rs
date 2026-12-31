@@ -6,7 +6,7 @@ use std::rc::Rc;
 use gpui_kit::*;
 
 use super::finder::{SearchPaint, hit_color};
-use crate::interaction::DropPoint;
+use crate::interaction::{AddMark, DropPoint};
 use crate::layout::{BoxKind, LBox, Layout, Rect};
 use crate::tree::{NodeId, TaskState};
 
@@ -144,6 +144,8 @@ pub struct PaintInput<'a> {
     pub marquee: Option<Rect>,
     pub drag: Option<&'a DragPaint>,
     pub search: Option<&'a SearchPaint>,
+    /// 浮現的新增圓標，以及要不要反白。
+    pub adds: &'a [(AddMark, bool)],
 }
 
 /// 拖曳中的畫面。
@@ -239,8 +241,12 @@ pub fn paint(input: &PaintInput, window: &mut Window, cx: &mut App) {
             }
         }
         if let Some(p) = &d.drop {
-            paint_drop(p, d.active, o, window);
+            paint_plus((p.x, p.y), p.dia, d.active, o, window);
         }
+    }
+
+    for (m, hot) in input.adds {
+        paint_plus((m.x, m.y), m.dia, *hot, o, window);
     }
 }
 
@@ -512,9 +518,9 @@ fn paint_check(
     }
 }
 
-/// 落點的十字圓標；`active` 時反白。
-fn paint_drop(d: &DropPoint, active: bool, o: Point<Pixels>, window: &mut Window) {
-    let circle = Rect::new(d.x - d.dia / 2.0, d.y - d.dia / 2.0, d.dia, d.dia);
+/// 十字圓標（拖曳的落點、新增圓標）；`active` 時反白。
+fn paint_plus((x, y): (f32, f32), dia: f32, active: bool, o: Point<Pixels>, window: &mut Window) {
+    let circle = Rect::new(x - dia / 2.0, y - dia / 2.0, dia, dia);
     let (back, plus) = if active {
         (color(ACCENT), white())
     } else {
@@ -522,19 +528,19 @@ fn paint_drop(d: &DropPoint, active: bool, o: Point<Pixels>, window: &mut Window
     };
     window.paint_quad(quad(
         bounds_of(circle, o),
-        px(d.dia / 2.0),
+        px(dia / 2.0),
         back,
         px(1.5),
         color(ACCENT),
         BorderStyle::Solid,
     ));
-    let arm = d.dia * 0.28;
+    let arm = dia * 0.28;
     let at = |x: f32, y: f32| point(o.x + px(x), o.y + px(y));
     let mut p = PathBuilder::stroke(px(1.5));
-    p.move_to(at(d.x - arm, d.y));
-    p.line_to(at(d.x + arm, d.y));
-    p.move_to(at(d.x, d.y - arm));
-    p.line_to(at(d.x, d.y + arm));
+    p.move_to(at(x - arm, y));
+    p.line_to(at(x + arm, y));
+    p.move_to(at(x, y - arm));
+    p.line_to(at(x, y + arm));
     if let Ok(path) = p.build() {
         window.paint_path(path, plus);
     }

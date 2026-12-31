@@ -43,6 +43,45 @@ impl DropPoint {
     }
 }
 
+/// 新增圓標在節點的哪一邊。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddSide {
+    /// 上：插入在前面。
+    Before,
+    /// 右：插入子項。
+    Child,
+    /// 下：插入在後面。
+    After,
+}
+
+/// 滑鼠靠近節點時浮現的新增圓標（圖座標）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AddMark {
+    pub side: AddSide,
+    /// 圓心。
+    pub x: f32,
+    pub y: f32,
+    pub dia: f32,
+}
+
+impl AddMark {
+    fn reached(&self, x: f32, y: f32) -> bool {
+        (self.x - x).hypot(self.y - y) <= self.dia / 2.0 + ADD_HIT_MARGIN
+    }
+}
+
+/// 圓標比圓周多出的點擊範圍。
+const ADD_HIT_MARGIN: f32 = 2.0;
+/// 方塊比這個矮（縮放不到 50% 左右）就不顯示新增圓標，免得蓋住整個節點。
+const ADD_MIN_BOX_H: f32 = 10.0;
+
+/// 浮現新增圓標的節點，以及游標正指著的那一個。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AddHint {
+    pub node: NodeId,
+    pub hot: Option<AddSide>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasteMode {
     After,
@@ -938,6 +977,58 @@ impl MindMap {
         Some(uids)
     }
 
+    // ---- 新增圓標（§8.9）----
+
+    /// `node` 的三個新增圓標。上、下放在方塊外的列距中間而不壓在邊緣上，才不會蓋住名稱。
+    pub fn add_marks(&self, node: NodeId) -> Option<[AddMark; 3]> {
+        let l = &self.layout;
+        let h = l.line_box_h * l.scale;
+        let r = l.box_of(node).filter(|_| h >= ADD_MIN_BOX_H)?.rect;
+        let dia = (h * 0.5).min(18.0);
+        let out = layout::ROW_GAP / 2.0 * l.scale;
+        let mid = r.x + r.w / 2.0;
+        let mark = |side, x, y| AddMark { side, x, y, dia };
+        Some([
+            mark(AddSide::Before, mid, r.y - out),
+            mark(AddSide::Child, r.right() + out + h / 2.0, r.center_y()),
+            mark(AddSide::After, mid, r.bottom() + out),
+        ])
+    }
+
+    /// 游標在 (x, y) 時該浮現圓標的節點：離游標最近而且夠近的那一個。
+    /// 還指著 `current` 的圓標時不換節點，否則往圓標移動的途中會被隔壁的節點搶走。
+    pub fn add_hint(&self, x: f32, y: f32, current: Option<NodeId>) -> Option<AddHint> {
+        let hot = |n: NodeId| {
+            let marks = self.add_marks(n)?;
+            marks.iter().find(|m| m.reached(x, y)).map(|m| m.side)
+        };
+        if let Some((node, side)) = current.and_then(|n| Some((n, hot(n)?))) {
+            return Some(AddHint {
+                node,
+                hot: Some(side),
+            });
+        }
+        let l = &self.layout;
+        let range = (l.line_box_h * l.scale * 1.5).max(16.0);
+        let away = |r: &layout::Rect| {
+            let dx = (r.x - x).max(x - r.right()).max(0.0);
+            let dy = (r.y - y).max(y - r.bottom()).max(0.0);
+            dx.hypot(dy)
+        };
+        let (node, _) = l
+            .boxes
+            .iter()
+            .filter(|b| b.kind == BoxKind::Normal)
+            .filter_map(|b| Some((b.node?, away(&b.rect))))
+            .filter(|&(_, d)| d <= range)
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        self.add_marks(node)?;
+        Some(AddHint {
+            node,
+            hot: hot(node),
+        })
+    }
+
     // ---- 縮放 ----
 
     pub fn zoom_in_value(&self) -> f32 {
@@ -1321,6 +1412,41 @@ mod tests {
         let mid = x.x + x.w / 2.0;
         assert_eq!(at(&m, mid, x.bottom(), &[z], false), (a, 1));
         assert_eq!(at(&m, mid, y.y, &[z], false), (b, 0));
+    }
+
+    #[test]
+    fn add_hint_follows_the_nearest_node() {
+        let (m, [a, b, ..]) = drag_map();
+        let r = |n: NodeId| m.layout.box_of(n).unwrap().rect;
+        let hint = |x: f32, y: f32, current| m.add_hint(x, y, current).map(|h| (h.node, h.hot));
+        // 節點中央只浮現圓標，不指著任何一個，照樣可以點選節點。
+        let (cx, cy) = (r(a).x + r(a).w / 2.0, r(a).center_y());
+        assert_eq!(hint(cx, cy, None), Some((a, None)));
+        for mark in m.add_marks(a).unwrap() {
+            assert_eq!(hint(mark.x, mark.y, Some(a)), Some((a, Some(mark.side))));
+        }
+        // A、B 之間的圓標在同一個位置：從哪個節點過去就屬於哪個節點。
+        let below = m.add_marks(a).unwrap()[2];
+        assert_eq!(
+            hint(below.x, below.y + 1.0, Some(a)),
+            Some((a, Some(AddSide::After)))
+        );
+        assert_eq!(
+            hint(below.x, below.y + 1.0, Some(b)),
+            Some((b, Some(AddSide::Before)))
+        );
+        // 離得太遠就不浮現。
+        assert_eq!(hint(cx, r(a).y - 200.0, None), None);
+    }
+
+    #[test]
+    fn add_marks_are_hidden_when_zoomed_far_out() {
+        let (mut m, [a, ..]) = drag_map();
+        for (zoom, shown) in [(33.0, false), (50.0, true), (200.0, true)] {
+            m.zoom_percent = zoom;
+            relayout(&mut m);
+            assert_eq!(m.add_marks(a).is_some(), shown, "{zoom}%");
+        }
     }
 
     #[test]

@@ -27,7 +27,7 @@ use gpui_kit::*;
 
 use crate::document::{Document, TreeEdited};
 use crate::formats::{csv, native, tree_text};
-use crate::interaction::{DropPoint, MindMap, Nav, PasteMode, PendingCut, Reorder};
+use crate::interaction::{AddHint, AddMark, AddSide, DropPoint, MindMap, Nav, PasteMode, PendingCut, Reorder};
 use crate::layout::{self, BoxKind, Rect};
 use crate::tree::{NodeId, ROOT, Subtree, TaskState, normalize_name};
 use crate::{docs, layout::wrap};
@@ -173,6 +173,8 @@ enum Gesture {
         pos: Point<Pixels>,
         zoomed: bool,
     },
+    /// 左鍵按在新增圓標上。
+    Add(AddHint),
     /// 拖曳搜尋結果清單的上緣；`start` 是按下時的游標高度與清單高度。
     ResizeList {
         start: (f32, f32),
@@ -207,6 +209,12 @@ pub struct MapView {
     needs_layout: bool,
     line_height: f32,
     hover_node: bool,
+    /// 滑鼠附近的節點浮現的新增圓標（§8.9）。
+    add_hint: Option<AddHint>,
+    /// 用 Esc 收起圓標的節點：游標換到別的節點或離開之前不再浮現。
+    add_dismissed: Option<NodeId>,
+    /// 上次更新圓標時的游標位置：系統會在滑鼠沒動時也送移動事件，那種不算。
+    add_mouse: Point<Pixels>,
     overlay: Option<files::Overlay>,
     search: Option<finder::Finder>,
     /// 正在顯示的成功提示（「複製成功」「存檔成功」）；數字是第幾次提示，讓舊的計時器不會提早關掉新的。
@@ -233,6 +241,9 @@ impl MapView {
             needs_layout: true,
             line_height: (FONT_PX * 1.2).ceil(),
             hover_node: false,
+            add_hint: None,
+            add_dismissed: None,
+            add_mouse: Point::default(),
             overlay: None,
             search: None,
             notice: None,
@@ -254,6 +265,7 @@ impl MapView {
         });
         cx.observe_window_activation(window, |this, window, cx| {
             this.alt = menu::AltState::Idle;
+            this.hide_add_hint(cx);
             if window.is_window_active() {
                 this.refresh_docs();
                 this.needs_layout = true;
@@ -1338,6 +1350,12 @@ impl MapView {
                 }
                 window.focus(&self.focus, cx);
                 self.check_cut(cx);
+                // 放開才新增：按下時就開編輯框的話，焦點會被這一下按鍵搶回畫布。
+                if let Some(hint) = self.add_hint_at(e.position).filter(|h| h.hot.is_some()) {
+                    self.gesture = Gesture::Add(hint);
+                    cx.notify();
+                    return;
+                }
                 let (node, icon) = self.graph_hit(e.position);
                 self.gesture = Gesture::Press {
                     pos: e.position,
@@ -1361,7 +1379,65 @@ impl MapView {
         cx.notify();
     }
 
-    fn mouse_move(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+    /// 重算游標附近的新增圓標；`over` 表示游標在畫布上，沒有被小地圖、選單或視窗蓋住。
+    fn update_add_hint(&mut self, e: &MouseMoveEvent, over: bool, cx: &mut Context<Self>) {
+        if e.position == self.add_mouse {
+            return;
+        }
+        self.add_mouse = e.position;
+        let idle = over
+            && matches!(self.gesture, Gesture::None)
+            && e.pressed_button.is_none()
+            && !e.modifiers.modified()
+            && self.edit.is_none()
+            && self.menu.is_none()
+            && self.overlay.is_none();
+        let (x, y) = self.to_graph(e.position);
+        let current = self.add_hint.map(|h| h.node);
+        let mut hint = self.map.add_hint(x, y, current).filter(|_| idle);
+        if hint.is_some() && hint.map(|h| h.node) == self.add_dismissed {
+            hint = None;
+        } else {
+            self.add_dismissed = None;
+        }
+        if hint != self.add_hint {
+            self.add_hint = hint;
+            cx.notify();
+        }
+    }
+
+    /// 圓標正浮現時，游標在 `p` 指著哪一個。
+    fn add_hint_at(&self, p: Point<Pixels>) -> Option<AddHint> {
+        let node = self.add_hint?.node;
+        let (x, y) = self.to_graph(p);
+        self.map
+            .add_hint(x, y, Some(node))
+            .filter(|h| h.node == node)
+    }
+
+    /// 收起新增圓標，滑鼠再移動才會浮現。
+    fn hide_add_hint(&mut self, cx: &mut Context<Self>) {
+        if self.add_hint.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn mouse_move(&mut self, e: &MouseMoveEvent, over: bool, cx: &mut Context<Self>) {
+        // 按著圓標時維持原樣，放開才決定要不要新增。
+        if let Gesture::Add(hint) = self.gesture {
+            if e.pressed_button == Some(MouseButton::Left) {
+                let hot = self.add_hint_at(e.position).and_then(|h| h.hot);
+                self.add_hint = Some(AddHint {
+                    hot: hot.filter(|_| hot == hint.hot),
+                    ..hint
+                });
+                cx.notify();
+                return;
+            }
+            // 在視窗外放開而沒收到放開事件：當作取消。
+            self.gesture = Gesture::None;
+        }
+        self.update_add_hint(e, over, cx);
         let beyond = |a: Point<Pixels>, b: Point<Pixels>| {
             f32::from((a.x - b.x).abs()) > DRAG_THRESHOLD
                 || f32::from((a.y - b.y).abs()) > DRAG_THRESHOLD
@@ -1600,6 +1676,19 @@ impl MapView {
                     self.finish_drag(d, window, cx);
                 }
             }
+            Gesture::Add(hint) if e.button == MouseButton::Left => {
+                let reached = self.add_hint_at(e.position) == Some(hint);
+                self.hide_add_hint(cx);
+                if let Some(side) = hint.hot.filter(|_| reached) {
+                    let cmd = match side {
+                        AddSide::Before => Cmd::InsertBefore,
+                        AddSide::Child => Cmd::InsertChild,
+                        AddSide::After => Cmd::InsertAfter,
+                    };
+                    self.map.clear_marks();
+                    self.run(cmd, Some(hint.node), window, cx);
+                }
+            }
             Gesture::Marquee { .. } => cx.notify(),
             Gesture::Pan { right, .. } => {
                 let _ = right;
@@ -1630,6 +1719,7 @@ impl MapView {
     }
 
     fn scroll_wheel(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide_add_hint(cx);
         let dy = match e.delta {
             ScrollDelta::Pixels(p) => f32::from(p.y),
             ScrollDelta::Lines(l) => l.y * WHEEL_NOTCH,
@@ -1713,6 +1803,18 @@ impl MapView {
         let k = &e.keystroke;
         let m = k.modifiers;
         let key = k.key.as_str();
+        // 按任何鍵都收起新增圓標；Esc 只做這件事，而且同一個節點不會馬上又浮現。
+        if let Some(hint) = self.add_hint {
+            self.hide_add_hint(cx);
+            if key == "escape" {
+                if matches!(self.gesture, Gesture::Add(_)) {
+                    self.gesture = Gesture::None;
+                }
+                self.add_dismissed = Some(hint.node);
+                cx.stop_propagation();
+                return;
+            }
+        }
         if self.overlay.is_some() {
             if self.doc_key(e, window, cx)
                 || self.markdown_key(e, window, cx)
@@ -1846,6 +1948,9 @@ impl MapView {
         cx: &mut Context<Self>,
     ) {
         let m = e.modifiers;
+        if m.modified() {
+            self.hide_add_hint(cx);
+        }
         let alt_only = m.alt && !m.control && !m.shift && !m.platform;
         let next = match self.alt {
             _ if alt_only && !matches!(self.alt, menu::AltState::Held { .. }) => {
@@ -2247,6 +2352,13 @@ impl Render for MapView {
             )),
             _ => None,
         };
+        // 滑鼠離開視窗時 GPUI 會重畫，這裡就不再畫圓標。
+        let adds: Vec<(AddMark, bool)> = self
+            .add_hint
+            .filter(|_| window.is_window_hovered() && self.edit.is_none())
+            .and_then(|h| Some((h, self.map.add_marks(h.node)?)))
+            .map(|(h, marks)| marks.map(|m| (m, h.hot == Some(m.side))).to_vec())
+            .unwrap_or_default();
         let marks: HashSet<NodeId> = self.map.mark_set().clone();
         let search = self.search_paint();
         let cursor = match &self.gesture {
@@ -2254,7 +2366,7 @@ impl Render for MapView {
             Gesture::Drag(_) => CursorStyle::PointingHand,
             Gesture::Pan { .. } => CursorStyle::ResizeUpRightDownLeft,
             Gesture::ResizeList { .. } => CursorStyle::ResizeUpDown,
-            _ if self.hover_node => CursorStyle::PointingHand,
+            _ if self.hover_node || adds.iter().any(|a| a.1) => CursorStyle::PointingHand,
             _ => CursorStyle::Arrow,
         };
 
@@ -2274,6 +2386,7 @@ impl Render for MapView {
                         marquee,
                         drag: drag.as_ref(),
                         search: search.as_ref(),
+                        adds: &adds,
                     };
                     paint::paint(&input, window, cx);
                 });
@@ -2287,9 +2400,11 @@ impl Render for MapView {
                     }
                 });
                 let v = view.clone();
-                window.on_mouse_event(move |e: &MouseMoveEvent, phase, _window, cx| {
+                let hb = hitbox.clone();
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble {
-                        v.update(cx, |this, cx| this.mouse_move(e, cx));
+                        let over = hb.is_hovered(window) && window.is_window_active();
+                        v.update(cx, |this, cx| this.mouse_move(e, over, cx));
                     }
                 });
                 let v = view.clone();
