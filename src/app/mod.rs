@@ -21,8 +21,8 @@ use gpui_kit::*;
 
 use crate::document::{Document, TreeEdited};
 use crate::formats::{csv, native, tree_text};
-use crate::interaction::{MindMap, Nav, PasteMode, PendingCut, Reorder, Zone};
-use crate::layout::{self, BoxKind, Layout, MovePreview, Rect};
+use crate::interaction::{DropPoint, MindMap, Nav, PasteMode, PendingCut, Reorder};
+use crate::layout::{self, BoxKind, Rect};
 use crate::tree::{NodeId, ROOT, Subtree, TaskState, normalize_name};
 use crate::{docs, layout::wrap};
 
@@ -119,16 +119,20 @@ struct EditSession {
     _subs: Vec<Subscription>,
 }
 
-/// 拖曳搬移的狀態。
+/// 拖曳搬移的狀態。選取與多選在放下之前都不動，所以取消時不必還原。
 struct DragState {
     moving: Vec<NodeId>,
+    /// `moving` 與它們的所有子孫。
+    subtree: Rc<HashSet<NodeId>>,
     held: NodeId,
-    target: Option<NodeId>,
-    zones: Vec<Zone>,
-    active: Option<Zone>,
+    /// 按下的位置（100% 縮放的圖座標）。
+    grab: (f32, f32),
+    pos: Point<Pixels>,
+    /// 離游標最近的落點。
+    drop: Option<DropPoint>,
+    /// 游標進入落點的感應範圍，放開就會接上。
+    active: bool,
     copy: bool,
-    /// 預覽排版與它在原圖座標中的位移。
-    preview: Option<(Rc<Layout>, f32, f32)>,
 }
 
 enum Gesture {
@@ -185,8 +189,6 @@ pub struct MapView {
     needs_layout: bool,
     line_height: f32,
     hover_node: bool,
-    /// 下一次放開左鍵時略過（拖曳中按 Esc）。
-    skip_click: bool,
     overlay: Option<files::Overlay>,
     /// 正在小地圖上按住拖曳。
     minimap_drag: bool,
@@ -209,7 +211,6 @@ impl MapView {
             needs_layout: true,
             line_height: (FONT_PX * 1.2).ceil(),
             hover_node: false,
-            skip_click: false,
             overlay: None,
             minimap_drag: false,
             alt: menu::AltState::Idle,
@@ -226,6 +227,8 @@ impl MapView {
                 this.refresh_docs();
                 this.needs_layout = true;
                 this.check_cut(cx);
+                cx.notify();
+            } else if this.cancel_drag() {
                 cx.notify();
             }
         })
@@ -1287,7 +1290,7 @@ impl MapView {
         cx.notify();
     }
 
-    fn mouse_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn mouse_move(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
         let beyond = |a: Point<Pixels>, b: Point<Pixels>| {
             f32::from((a.x - b.x).abs()) > DRAG_THRESHOLD
                 || f32::from((a.y - b.y).abs()) > DRAG_THRESHOLD
@@ -1310,26 +1313,25 @@ impl MapView {
                 }
                 match node {
                     Some(n) => {
-                        if !self.map.is_marked(n) {
-                            self.map.clear_marks();
-                        }
-                        let moving = if self.map.is_marked(n) {
-                            self.map.top_marks()
-                        } else {
-                            vec![n]
-                        };
-                        self.map.select(Some(n));
+                        let moving = self.map.drag_nodes(n);
+                        let tree = self.map.doc.tree();
+                        let subtree = moving
+                            .iter()
+                            .flat_map(|&m| std::iter::once(m).chain(tree.descendants(m)))
+                            .collect();
+                        let (x, y) = self.to_graph(pos);
+                        let scale = self.map.layout.scale;
                         self.gesture = Gesture::Drag(DragState {
                             moving,
+                            subtree: Rc::new(subtree),
                             held: n,
-                            target: None,
-                            zones: Vec::new(),
-                            active: None,
+                            grab: (x / scale, y / scale),
+                            pos: e.position,
+                            drop: None,
+                            active: false,
                             copy: e.modifiers.control,
-                            preview: None,
                         });
-                        self.relayout(window);
-                        self.update_drag(e.position, e.modifiers.control, window);
+                        self.update_drag(e.position, e.modifiers.control);
                     }
                     None => {
                         let start = self.to_graph(pos);
@@ -1348,10 +1350,12 @@ impl MapView {
                 }
                 cx.notify();
             }
+            // 在視窗外放開而沒收到放開事件：當作取消。
+            Gesture::Drag(_) if e.pressed_button != Some(MouseButton::Left) => cx.notify(),
             Gesture::Drag(d) => {
                 self.gesture = Gesture::Drag(d);
                 self.autoscroll(e.position);
-                self.update_drag(e.position, e.modifiers.control, window);
+                self.update_drag(e.position, e.modifiers.control);
                 cx.notify();
             }
             Gesture::Marquee { start, base, .. } => {
@@ -1455,83 +1459,25 @@ impl MapView {
         self.map.set_marks(marks);
     }
 
-    fn update_drag(&mut self, p: Point<Pixels>, copy: bool, window: &mut Window) {
+    /// 依游標位置重找最近的落點。
+    fn update_drag(&mut self, p: Point<Pixels>, copy: bool) {
         let (x, y) = self.to_graph(p);
-        let Gesture::Drag(d) = &self.gesture else {
+        let Gesture::Drag(d) = &mut self.gesture else {
             return;
         };
-        let (moving, previous) = (d.moving.clone(), d.target);
-        let found = self.map.drop_target(x, y, &moving, copy, previous);
-        let (target, zones) = match found {
-            Some((t, z)) => (Some(t), z),
-            None => (None, Vec::new()),
-        };
-        let active = zones.iter().copied().find(|z| z.rect.contains(x, y));
-        let old = match &self.gesture {
-            Gesture::Drag(d) => (d.active, d.copy, d.preview.is_some()),
-            _ => return,
-        };
-        let need_preview = active != old.0 || copy != old.1 || (active.is_some() && !old.2);
-        let preview = if !need_preview {
-            match &self.gesture {
-                Gesture::Drag(d) => d.preview.clone(),
-                _ => None,
-            }
-        } else {
-            match (active, target) {
-                (Some(z), Some(t)) => {
-                    let mp = MovePreview {
-                        parent: z.parent,
-                        position: z.position,
-                        moving: moving.clone(),
-                        copy,
-                        target: t,
-                        reserve: MindMap::reserve_for(&zones),
-                    };
-                    self.preview_layout(&mp, t, window)
-                }
-                _ => None,
-            }
-        };
-        let active = if preview.is_some() { active } else { None };
-        if let Gesture::Drag(d) = &mut self.gesture {
-            d.target = target;
-            d.zones = zones;
-            d.active = active;
-            d.copy = copy;
-            d.preview = preview;
-        }
+        d.pos = p;
+        d.copy = copy;
+        d.drop = self.map.nearest_drop(x, y, &d.moving, copy);
+        d.active = d.drop.is_some_and(|z| z.reached(x, y));
     }
 
-    /// 預覽排版，平移到目標節點和原圖重合。
-    fn preview_layout(
-        &mut self,
-        mp: &MovePreview,
-        target: NodeId,
-        window: &mut Window,
-    ) -> Option<(Rc<Layout>, f32, f32)> {
-        let text_system = window.text_system().clone();
-        let mut measure = |s: &str| -> f32 {
-            let run = TextRun {
-                len: s.len(),
-                font: font(FONT_FAMILY),
-                color: black(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            f32::from(
-                text_system
-                    .shape_line(SharedString::from(s.to_string()), px(FONT_PX), &[run], None)
-                    .width,
-            )
-        };
-        let l = self
-            .map
-            .compute_layout(Some(mp), &mut measure, self.line_height);
-        let after = l.box_of(target)?.rect;
-        let before = self.map.layout.box_of(target)?.rect;
-        Some((Rc::new(l), before.x - after.x, before.y - after.y))
+    /// 取消拖曳；沒有在拖曳時回傳 false。
+    fn cancel_drag(&mut self) -> bool {
+        let dragging = matches!(self.gesture, Gesture::Drag(_));
+        if dragging {
+            self.gesture = Gesture::None;
+        }
+        dragging
     }
 
     fn mouse_up(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1539,9 +1485,6 @@ impl MapView {
             Gesture::Press {
                 node, ctrl, icon, ..
             } if e.button == MouseButton::Left => {
-                if std::mem::take(&mut self.skip_click) {
-                    return;
-                }
                 match icon {
                     Some(Icon::Expander(n)) => {
                         self.map.toggle_expanded(n);
@@ -1570,8 +1513,13 @@ impl MapView {
                 }
                 cx.notify();
             }
-            Gesture::Drag(d) => {
-                self.finish_drag(d, e.modifiers.control, window, cx);
+            Gesture::Drag(d) if e.button == MouseButton::Left => {
+                // 以放開當下的位置與 Ctrl 為準。
+                self.gesture = Gesture::Drag(d);
+                self.update_drag(e.position, e.modifiers.control);
+                if let Gesture::Drag(d) = std::mem::replace(&mut self.gesture, Gesture::None) {
+                    self.finish_drag(d, window, cx);
+                }
             }
             Gesture::Marquee { .. } => cx.notify(),
             Gesture::Pan { right, .. } => {
@@ -1587,39 +1535,19 @@ impl MapView {
         }
     }
 
-    fn finish_drag(
-        &mut self,
-        d: DragState,
-        copy: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(zone) = d.active else {
-            self.relayout(window);
-            cx.notify();
+    fn finish_drag(&mut self, d: DragState, window: &mut Window, cx: &mut Context<Self>) {
+        cx.notify();
+        let Some(to) = d.drop.filter(|_| d.active) else {
             return;
         };
-        if copy {
-            let tree = self.map.doc.tree();
-            let snaps = tree.snapshots(&d.moving);
-            let primary = tree.uid(d.held);
-            if let Some((e, map)) = self
-                .map
-                .doc
-                .paste(zone.parent, zone.position, &snaps, primary)
-            {
-                self.after_edit(Some(e), window, cx);
-                let dir = self.docs_dir();
-                self.copy_docs(dir, &map, window, cx);
-            }
-        } else {
-            let e = self
-                .map
-                .doc
-                .move_nodes(&d.moving, zone.parent, zone.position, Some(d.held));
-            self.after_edit(e, window, cx);
+        let Some(uids) = self.map.drop_nodes(&d.moving, d.held, &to, d.copy) else {
+            return;
+        };
+        self.after_edit(None, window, cx);
+        if d.copy {
+            let dir = self.docs_dir();
+            self.copy_docs(dir, &uids, window, cx);
         }
-        cx.notify();
     }
 
     fn scroll_wheel(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1654,6 +1582,7 @@ impl MapView {
                     *start_mouse = e.position;
                     *start_origin = self.origin;
                 }
+                Gesture::Drag(_) => self.update_drag(e.position, e.modifiers.control),
                 _ => {}
             }
             cx.notify();
@@ -1676,6 +1605,7 @@ impl MapView {
         let nx = (ox + dx).clamp((vw - gw).min(0.0).min(ox), 0.0f32.max(ox));
         let ny = (oy + dy).clamp((vh - gh).min(0.0).min(oy), 0.0f32.max(oy));
         self.origin = (nx, ny);
+        self.update_drag(e.position, e.modifiers.control);
         cx.notify();
     }
 
@@ -1855,7 +1785,7 @@ impl MapView {
         }
         if matches!(self.gesture, Gesture::Drag(_)) {
             let p = window.mouse_position();
-            self.update_drag(p, e.modifiers.control, window);
+            self.update_drag(p, e.modifiers.control);
             cx.notify();
         }
     }
@@ -1871,6 +1801,10 @@ impl MapView {
         let ctrl = m.control;
         let shift = m.shift;
         let alt = m.alt;
+        // 拖曳中只認 Esc：其他指令會改到正在拖的節點。
+        if matches!(self.gesture, Gesture::Drag(_)) && key != "escape" {
+            return true;
+        }
         // MindMap 專屬。
         match (key, ctrl, shift, alt) {
             ("enter", true, false, false) => {
@@ -1914,10 +1848,7 @@ impl MapView {
                 cx.notify();
                 return true;
             }
-            if matches!(self.gesture, Gesture::Drag(_)) {
-                self.gesture = Gesture::None;
-                self.skip_click = true;
-                self.relayout(window);
+            if self.cancel_drag() {
                 cx.notify();
                 return true;
             }
@@ -2192,19 +2123,19 @@ impl Render for MapView {
         let origin_offset = self.origin;
         let center = self.center_offset();
 
-        // 拖曳中：有落點時顯示預覽圖，否則原圖；插入區塊畫在上面。
-        let (paint_layout, preview_shift, drop_info, show_marks) = match &self.gesture {
-            Gesture::Drag(d) => {
-                let drop = d
-                    .target
-                    .and_then(|t| layout_rc.box_of(t))
-                    .map(|b| (b.rect, d.zones.clone(), d.active.map(|z| z.kind)));
-                match &d.preview {
-                    Some((l, dx, dy)) => (l.clone(), (*dx, *dy), drop, false),
-                    None => (layout_rc.clone(), (0.0, 0.0), drop, true),
-                }
-            }
-            _ => (layout_rc.clone(), (0.0, 0.0), None, true),
+        // 拖曳中：圖不重排，被拖的子樹跟著游標，最近的落點畫在最上層。
+        let drag = match &self.gesture {
+            Gesture::Drag(d) => Some(paint::DragPaint {
+                subtree: d.subtree.clone(),
+                copy: d.copy,
+                origin: point(
+                    d.pos.x - px(d.grab.0 * layout_rc.scale),
+                    d.pos.y - px(d.grab.1 * layout_rc.scale),
+                ),
+                drop: d.drop,
+                active: d.active,
+            }),
+            _ => None,
         };
         let marquee = match &self.gesture {
             Gesture::Marquee { start, current, .. } => Some(Rect::new(
@@ -2217,7 +2148,7 @@ impl Render for MapView {
         };
         let marks: HashSet<NodeId> = self.map.mark_set().clone();
         let cursor = match &self.gesture {
-            Gesture::Drag(d) if d.active.is_none() => CursorStyle::OperationNotAllowed,
+            Gesture::Drag(d) if !d.active => CursorStyle::OperationNotAllowed,
             Gesture::Drag(_) => CursorStyle::PointingHand,
             Gesture::Pan { .. } => CursorStyle::ResizeUpRightDownLeft,
             _ if self.hover_node => CursorStyle::PointingHand,
@@ -2228,24 +2159,17 @@ impl Render for MapView {
             move |bounds, window, _cx| window.insert_hitbox(bounds, HitboxBehavior::Normal),
             move |bounds, hitbox, window, cx| {
                 window.paint_quad(fill(bounds, white()));
-                let base = point(
+                let o = point(
                     bounds.origin.x + px(origin_offset.0),
                     bounds.origin.y + px(origin_offset.1 + center),
                 );
-                let o = point(base.x + px(preview_shift.0), base.y + px(preview_shift.1));
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
                     let input = paint::PaintInput {
-                        layout: &paint_layout,
+                        layout: &layout_rc,
                         origin: o,
                         marks: &marks,
-                        show_marks,
                         marquee,
-                        drop: drop_info.as_ref().map(|(t, z, a)| paint::DropPaint {
-                            target: *t,
-                            zones: z,
-                            active: *a,
-                            origin: base,
-                        }),
+                        drag: drag.as_ref(),
                     };
                     paint::paint(&input, window, cx);
                 });
@@ -2259,9 +2183,9 @@ impl Render for MapView {
                     }
                 });
                 let v = view.clone();
-                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, _window, cx| {
                     if phase == DispatchPhase::Bubble {
-                        v.update(cx, |this, cx| this.mouse_move(e, window, cx));
+                        v.update(cx, |this, cx| this.mouse_move(e, cx));
                     }
                 });
                 let v = view.clone();

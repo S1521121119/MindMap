@@ -1,11 +1,11 @@
 //! 畫布的互動規則（§6、§8.2、§8.4～§8.6），不碰 GPUI：雙軌選取、路徑記憶、數字跳轉、
-//! 延遲剪下、拖曳插入區塊。GPUI 層只把事件翻成這裡的呼叫。
+//! 延遲剪下、拖曳落點。GPUI 層只把事件翻成這裡的呼叫。
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::document::{Document, EditAction, TreeEdited};
-use crate::layout::{self, BoxKind, Layout, MovePreview, Rect, Reserve, TaskFilter};
+use crate::layout::{self, BoxKind, Layout, TaskFilter};
 use crate::tree::{NodeId, ROOT, Uid};
 
 pub const ZOOM_STEPS: [f32; 17] = [
@@ -19,20 +19,28 @@ pub struct PendingCut {
     pub clip_text: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ZoneKind {
-    Before,
-    After,
-    Child,
+/// 拖曳時可以接上的位置，畫成一個十字圓標（圖座標）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DropPoint {
+    pub parent: NodeId,
+    /// 依移動前的順序算的位置。
+    pub position: usize,
+    /// 圓心。
+    pub x: f32,
+    pub y: f32,
+    /// 圓標直徑。
+    pub dia: f32,
+    /// 感應半徑：游標離圓心在這個距離內才會接上。
+    pub range: f32,
 }
 
-/// 拖曳時目標節點旁的插入區塊。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Zone {
-    pub kind: ZoneKind,
-    pub rect: Rect,
-    pub parent: NodeId,
-    pub position: usize,
+impl DropPoint {
+    pub fn distance_to(&self, x: f32, y: f32) -> f32 {
+        (self.x - x).hypot(self.y - y)
+    }
+    pub fn reached(&self, x: f32, y: f32) -> bool {
+        self.distance_to(x, y) <= self.range
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,7 +95,6 @@ pub struct MindMap {
     pub task_filter: TaskFilter,
     pub zoom_percent: f32,
     pub placeholder: Option<(NodeId, usize)>,
-    pub preview: Option<MovePreview>,
     pub cut: Option<PendingCut>,
     digit: Option<(String, NodeId)>,
     /// 有文件的 uid（§10.9），由 app 維護。
@@ -110,7 +117,6 @@ impl MindMap {
             task_filter: TaskFilter::default(),
             zoom_percent: 100.0,
             placeholder: None,
-            preview: None,
             cut: None,
             digit: None,
             docs: HashSet::new(),
@@ -167,8 +173,7 @@ impl MindMap {
     /// 重新排版。`measure` 是 100% 縮放下的字寬（呼叫端負責量測，這裡負責快取）。
     pub fn relayout(&mut self, measure: &mut dyn FnMut(&str) -> f32, line_height: f32) {
         self.reselect_visible();
-        self.layout =
-            Rc::new(self.compute_layout(self.preview.clone().as_ref(), measure, line_height));
+        self.layout = Rc::new(self.compute_layout(measure, line_height));
         let layout = &self.layout;
         self.marks.retain(|&n| {
             layout
@@ -198,24 +203,19 @@ impl MindMap {
         self.select(Some(cur));
     }
 
-    /// 匯出用的排版：不套用待辦篩選、沒有拖曳預覽。
+    /// 匯出用的排版：不套用待辦篩選。
     pub fn export_layout(
         &mut self,
         measure: &mut dyn FnMut(&str) -> f32,
         line_height: f32,
     ) -> Layout {
         let filter = std::mem::take(&mut self.task_filter);
-        let out = self.compute_layout(None, measure, line_height);
+        let out = self.compute_layout(measure, line_height);
         self.task_filter = filter;
         out
     }
 
-    pub fn compute_layout(
-        &mut self,
-        preview: Option<&MovePreview>,
-        measure: &mut dyn FnMut(&str) -> f32,
-        line_height: f32,
-    ) -> Layout {
+    fn compute_layout(&mut self, measure: &mut dyn FnMut(&str) -> f32, line_height: f32) -> Layout {
         // 先把用得到的字串量好，排版本身只讀快取。
         let mut cache = std::mem::take(&mut self.measure_cache);
         let expanded = &self.expanded;
@@ -247,7 +247,6 @@ impl MindMap {
             show_child_count: self.show_child_count,
             zoom: self.zoom_percent / 100.0,
             placeholder: self.placeholder,
-            preview,
             is_cut: &is_cut,
             has_doc: &has_doc,
             measure: &m,
@@ -760,95 +759,135 @@ impl MindMap {
         Some((tops, parent, position))
     }
 
-    // ---- 拖曳插入區塊（§8.5）----
+    // ---- 拖曳（§8.5）----
 
-    fn in_moving(&self, n: NodeId, moving: &[NodeId]) -> bool {
-        moving
+    /// 按住 `held` 拖曳時帶走的節點：它自己，加上同樣被多選的兄弟；依兄弟順序。
+    pub fn drag_nodes(&self, held: NodeId) -> Vec<NodeId> {
+        if !self.is_marked(held) {
+            return vec![held];
+        }
+        let tree = self.doc.tree();
+        tree.children(tree.parent(held).unwrap_or(ROOT))
             .iter()
-            .any(|&m| m == n || self.doc.tree().is_descendant_of(n, m))
+            .copied()
+            .filter(|&n| self.is_marked(n))
+            .collect()
     }
 
-    /// 目標節點旁有效的插入區塊（以目前、沒有預覽的排版算）。
-    pub fn zones(&self, target: NodeId, moving: &[NodeId], copy: bool) -> Vec<Zone> {
-        let Some(b) = self.layout.box_of(target) else {
-            return Vec::new();
-        };
+    /// 離 (x, y) 最近的有效落點（圖座標）。無效的是：在被拖的子樹裡，或搬了等於沒動。
+    pub fn nearest_drop(&self, x: f32, y: f32, moving: &[NodeId], copy: bool) -> Option<DropPoint> {
         let tree = self.doc.tree();
         let scale = self.layout.scale;
         let h = self.layout.line_box_h * scale;
         let gap = (h * 0.1).min(2.0 * scale).max(1.0);
-        let r = b.rect;
-        let parent = tree.parent(target).unwrap_or(ROOT);
-        let sib = tree.sibling_number(target);
-        let all = [
-            Zone {
-                kind: ZoneKind::Before,
-                rect: Rect::new(r.x, r.y - gap - 0.75 * h, r.w, 0.75 * h),
-                parent,
-                position: sib - 1,
-            },
-            Zone {
-                kind: ZoneKind::After,
-                rect: Rect::new(r.x, r.bottom() + gap, r.w, 0.75 * h),
-                parent,
-                position: sib,
-            },
-            Zone {
-                kind: ZoneKind::Child,
-                rect: Rect::new(r.right() + gap, r.center_y() - h / 2.0, h, h),
-                parent: target,
-                position: tree.children(target).len(),
-            },
-        ];
-        all.into_iter()
-            .filter(|z| z.parent == ROOT || !self.in_moving(z.parent, moving))
-            .filter(|z| {
-                copy || self
-                    .doc
-                    .move_target(moving, z.parent, z.position)
-                    .is_some_and(|(_, _, noop)| !noop)
-            })
-            .collect()
-    }
-
-    /// 找目標節點：先黏住上一個，否則找最近而且有有效區塊的候選。
-    pub fn drop_target(
-        &self,
-        x: f32,
-        y: f32,
-        moving: &[NodeId],
-        copy: bool,
-        previous: Option<NodeId>,
-    ) -> Option<(NodeId, Vec<Zone>)> {
-        let candidate = |n: NodeId| copy || !self.in_moving(n, moving);
-        if let Some(p) = previous.filter(|&p| self.is_drawn(p) && candidate(p)) {
-            let zones = self.zones(p, moving, copy);
-            if zones.iter().any(|z| z.rect.contains(x, y)) {
-                return Some((p, zones));
+        let mut points = Vec::new();
+        let mut parents = vec![ROOT];
+        while let Some(parent) = parents.pop() {
+            let mut add = |position: usize, x: f32, y: f32| {
+                points.push(DropPoint {
+                    parent,
+                    position,
+                    x,
+                    y,
+                    dia: (h * 0.7).clamp(10.0, 18.0),
+                    range: (h * 1.5).max(16.0),
+                });
+            };
+            let kids = tree.children(parent);
+            if let Some(b) = self.layout.box_of(parent) {
+                add(
+                    kids.len(),
+                    b.rect.right() + gap + h / 2.0,
+                    b.rect.center_y(),
+                );
+            }
+            // 上、下的圓心在方塊邊緣上：不同父節點的方塊可能上下緊鄰，再往外就會越過對方。
+            // 相鄰兄弟之間只有一個落點，放在兩者中間。
+            let mut above: Option<(usize, layout::Rect)> = None;
+            for (i, &k) in kids.iter().enumerate() {
+                let Some(b) = self.layout.box_of(k) else {
+                    continue;
+                };
+                // 搬移時被拖的節點已經離開；複製時還在原位，但不能放進自己的子樹。
+                let dragged = moving.contains(&k);
+                if dragged && !copy {
+                    continue;
+                }
+                let r = b.rect;
+                let cx = r.x + r.w / 2.0;
+                match above {
+                    Some((j, a)) => add(j + 1, cx, (a.bottom() + r.y) / 2.0),
+                    None => add(i, cx, r.y),
+                }
+                above = Some((i, r));
+                if !dragged {
+                    parents.push(k);
+                }
+            }
+            if let Some((j, a)) = above {
+                add(j + 1, a.x + a.w / 2.0, a.bottom());
             }
         }
-        let mut list: Vec<(f32, NodeId)> = self
-            .layout
-            .boxes
-            .iter()
-            .filter(|b| b.kind == BoxKind::Normal)
-            .filter_map(|b| b.node.map(|n| (b.rect.distance_to(x, y), n)))
-            .filter(|&(_, n)| candidate(n))
-            .collect();
-        list.sort_by(|a, b| a.0.total_cmp(&b.0));
-        list.into_iter().find_map(|(_, n)| {
-            let zones = self.zones(n, moving, copy);
-            (!zones.is_empty()).then_some((n, zones))
+        points.sort_by(|a, b| a.distance_to(x, y).total_cmp(&b.distance_to(x, y)));
+        points.into_iter().find(|p| {
+            copy || self
+                .doc
+                .move_target(moving, p.parent, p.position)
+                .is_some_and(|(_, _, noop)| !noop)
         })
     }
 
-    /// 由目前顯示的區塊算出預留方向。
-    pub fn reserve_for(zones: &[Zone]) -> Reserve {
-        Reserve {
-            above: zones.iter().any(|z| z.kind == ZoneKind::Before),
-            below: zones.iter().any(|z| z.kind == ZoneKind::After),
-            right: zones.iter().any(|z| z.kind == ZoneKind::Child),
+    /// 把拖曳的節點放到 `to`；沒有改變時回傳 None，否則回傳複製出來的 uid 對照（搬移時是空的）。
+    /// 不改變任何節點的展開狀態，只有原本沒有子節點的目標會展開；放進摺疊的目標時改選目標。
+    pub fn drop_nodes(
+        &mut self,
+        moving: &[NodeId],
+        held: NodeId,
+        to: &DropPoint,
+        copy: bool,
+    ) -> Option<Vec<(Uid, Uid)>> {
+        let tree = self.doc.tree();
+        let folded =
+            to.parent != ROOT && tree.has_children(to.parent) && !self.is_expanded(to.parent);
+        let (edited, uids) = if copy {
+            let open: HashSet<Uid> = moving
+                .iter()
+                .flat_map(|&n| std::iter::once(n).chain(tree.descendants(n)))
+                .filter(|&n| self.is_expanded(n))
+                .filter_map(|n| tree.uid(n))
+                .collect();
+            let (snaps, primary) = (tree.snapshots(moving), tree.uid(held));
+            let (e, uids) = self.doc.paste(to.parent, to.position, &snaps, primary)?;
+            // 複本沿用來源的展開狀態。
+            let open: HashSet<Uid> = uids
+                .iter()
+                .filter(|(src, _)| open.contains(src))
+                .map(|&(_, new)| new)
+                .collect();
+            let tree = self.doc.tree();
+            let copies: Vec<NodeId> = e
+                .nodes
+                .iter()
+                .flat_map(|&n| std::iter::once(n).chain(tree.descendants(n)))
+                .filter(|&n| tree.uid(n).is_some_and(|u| open.contains(&u)))
+                .collect();
+            for n in copies {
+                self.set_expanded(n, true);
+            }
+            (e, uids)
+        } else {
+            let e = self
+                .doc
+                .move_nodes(moving, to.parent, to.position, Some(held))?;
+            (e, Vec::new())
+        };
+        self.on_tree_edited(&edited);
+        if folded {
+            self.marks.clear();
+            self.select(Some(to.parent));
+            self.set_expanded(to.parent, false);
         }
+        Some(uids)
     }
 
     // ---- 縮放 ----
@@ -1141,41 +1180,147 @@ mod tests {
         assert_eq!(m.paste_target(PasteMode::After), Some((ROOT, 1)));
     }
 
+    /// 需求討論用的樹：Root ─ A、B、C ─（D ─ F ─ G、H）、E，全部展開。
+    fn drag_map() -> (MindMap, [NodeId; 8]) {
+        let mut t = Tree::new();
+        let a = t.add_path(&["Root", "A"]).unwrap();
+        let b = t.add_path(&["Root", "B"]).unwrap();
+        let g = t.add_path(&["Root", "C", "D", "F", "G"]).unwrap();
+        let h = t.add_path(&["Root", "C", "D", "F", "H"]).unwrap();
+        let e = t.add_path(&["Root", "C", "E"]).unwrap();
+        let f = t.parent(g).unwrap();
+        let d = t.parent(f).unwrap();
+        let c = t.parent(d).unwrap();
+        let root = t.parent(a).unwrap();
+        let mut m = MindMap::new(Document::from_tree(t, None, UNTITLED.into(), None));
+        m.expand_all(&[root], true);
+        m.select(Some(root));
+        relayout(&mut m);
+        (m, [a, b, c, d, e, f, g, h])
+    }
+
+    fn at(m: &MindMap, x: f32, y: f32, moving: &[NodeId], copy: bool) -> (NodeId, usize) {
+        let p = m.nearest_drop(x, y, moving, copy).unwrap();
+        (p.parent, p.position)
+    }
+
     #[test]
-    fn drop_zones_three_ways_and_validity() {
-        let (m, [root, i1, i2, i3, i4, _]) = map();
-        let zones = m.zones(i4, &[i2], false);
-        let kinds: Vec<ZoneKind> = zones.iter().map(|z| z.kind).collect();
-        assert_eq!(kinds, [ZoneKind::Before, ZoneKind::After, ZoneKind::Child]);
-        let child = zones.iter().find(|z| z.kind == ZoneKind::Child).unwrap();
-        assert_eq!((child.parent, child.position), (i4, 0));
-        // 原地不動的區塊不出現：i2 前面、i1 後面都是 i2 自己的位置。
-        assert!(
-            m.zones(i1, &[i2], false)
-                .iter()
-                .all(|z| z.kind != ZoneKind::After)
+    fn drag_takes_held_and_marked_siblings() {
+        let (mut m, [_, b, c, d, e, _, g, _]) = drag_map();
+        m.set_marks([c, d, g, e]);
+        assert_eq!(m.drag_nodes(d), [d, e]);
+        assert_eq!(m.drag_nodes(e), [d, e]);
+        assert_eq!(m.drag_nodes(g), [g]);
+        assert_eq!(m.drag_nodes(c), [c]);
+        // 沒被選取的節點只帶走自己；不同父節點的不跟著走。
+        assert_eq!(m.drag_nodes(b), [b]);
+        m.set_marks([b, d]);
+        assert_eq!(m.drag_nodes(d), [d]);
+    }
+
+    #[test]
+    fn nearest_drop_points() {
+        let (m, [a, b, c, d, _, f, ..]) = drag_map();
+        let root = m.doc.tree().parent(a).unwrap();
+        let r = |n: NodeId| m.layout.box_of(n).unwrap().rect;
+        let mid = |n: NodeId| r(n).x + r(n).w / 2.0;
+        // 上、下、右。
+        assert_eq!(at(&m, mid(a), r(a).y, &[d], false), (root, 0));
+        assert_eq!(
+            at(&m, r(a).right() + 12.0, r(a).center_y(), &[d], false),
+            (a, 0)
         );
-        assert!(
-            m.zones(i3, &[i2], false)
-                .iter()
-                .all(|z| z.kind != ZoneKind::Before)
-        );
-        // 複製模式可以原地。
-        assert_eq!(m.zones(i1, &[i2], true).len(), 3);
-        // 不可以拖進自己的子樹。
-        let (_, zs) = m.drop_target(0.0, 0.0, &[i3], false, None).unwrap();
-        assert!(zs.iter().all(|z| z.parent != i3));
-        let b = m.layout.box_of(i4).unwrap().rect;
-        let (t, zs) = m
-            .drop_target(b.right() + 5.0, b.center_y(), &[i2], false, None)
+        // A 的下面和 B 的上面是同一點。
+        let below = m.nearest_drop(mid(a), r(a).bottom(), &[d], false).unwrap();
+        let above = m.nearest_drop(mid(b), r(b).y, &[d], false).unwrap();
+        assert_eq!(below, above);
+        assert_eq!((below.parent, below.position), (root, 1));
+        // 離圓心夠近才接得上。
+        assert!(below.reached(below.x, below.y + below.range - 0.1));
+        assert!(!below.reached(below.x, below.y + below.range + 0.1));
+        // 在 D 自己的位置上：不會給出原位、也不會給出自己的子樹。
+        for n in [d, f] {
+            let p = m
+                .nearest_drop(mid(n), r(n).center_y(), &[d], false)
+                .unwrap();
+            assert!(p.parent != d && !m.doc.tree().is_descendant_of(p.parent, d));
+            assert!(!(p.parent == c && p.position < 2));
+        }
+        // 複製可以放在原位旁邊，仍然不能放進自己。
+        assert_eq!(at(&m, mid(d), r(d).y, &[d], true), (c, 0));
+        let p = m
+            .nearest_drop(r(d).right() + 12.0, r(d).center_y(), &[d], true)
             .unwrap();
-        assert_eq!(t, i4);
-        assert!(
-            zs.iter().any(
-                |z| z.kind == ZoneKind::Child && z.rect.contains(b.right() + 5.0, b.center_y())
-            )
+        assert!(p.parent != d && !m.doc.tree().is_descendant_of(p.parent, d));
+    }
+
+    /// 上下緊鄰但父節點不同的方塊：下緣屬於上面那個，上緣屬於下面那個。
+    #[test]
+    fn cousins_do_not_steal_each_others_drop_points() {
+        let mut t = Tree::new();
+        let p1 = t.add_path(&["R", "P1", "x"]).unwrap();
+        let p2 = t.add_path(&["R", "P2", "y"]).unwrap();
+        let z = t.add_path(&["R", "Z"]).unwrap();
+        let (a, b) = (t.parent(p1).unwrap(), t.parent(p2).unwrap());
+        let root = t.parent(z).unwrap();
+        let mut m = MindMap::new(Document::from_tree(t, None, UNTITLED.into(), None));
+        m.expand_all(&[root], true);
+        relayout(&mut m);
+        let (x, y) = (
+            m.layout.box_of(p1).unwrap().rect,
+            m.layout.box_of(p2).unwrap().rect,
         );
-        let _ = root;
+        let mid = x.x + x.w / 2.0;
+        assert_eq!(at(&m, mid, x.bottom(), &[z], false), (a, 1));
+        assert_eq!(at(&m, mid, y.y, &[z], false), (b, 0));
+    }
+
+    #[test]
+    fn drop_keeps_fold_state_and_selects() {
+        let point = |parent, position| DropPoint {
+            parent,
+            position,
+            x: 0.0,
+            y: 0.0,
+            dia: 0.0,
+            range: 0.0,
+        };
+        // 目標原本沒有子節點：展開，選取搬過去的節點；其他節點（含自己）的狀態不變。
+        let (mut m, [a, _, c, d, e, f, ..]) = drag_map();
+        m.set_expanded(f, false);
+        assert_eq!(
+            m.drop_nodes(&[d, e], d, &point(a, 0), false),
+            Some(Vec::new())
+        );
+        assert_eq!(m.doc.tree().children(a), [d, e]);
+        assert!(m.is_expanded(a) && m.is_expanded(d) && !m.is_expanded(f));
+        assert_eq!(m.selection(), Some(d));
+        assert_eq!(m.mark_set(), &HashSet::from([d, e]));
+        assert!(!m.doc.tree().has_children(c));
+
+        // 目標是摺疊的：保持摺疊，改選目標。
+        let (mut m, [_, b, c, ..]) = drag_map();
+        m.set_expanded(c, false);
+        relayout(&mut m);
+        m.drop_nodes(&[b], b, &point(c, 2), false).unwrap();
+        assert_eq!(m.doc.tree().parent(b), Some(c));
+        assert!(!m.is_expanded(c));
+        assert_eq!(m.selection(), Some(c));
+        assert!(m.mark_set().is_empty());
+
+        // 複製：來源不動，複本沿用展開狀態。
+        let (mut m, [a, _, c, d, _, f, ..]) = drag_map();
+        m.set_expanded(f, false);
+        let uids = m.drop_nodes(&[d], d, &point(a, 0), true).unwrap();
+        assert_eq!(uids.len(), 4);
+        assert_eq!(m.doc.tree().parent(d), Some(c));
+        let d2 = m.doc.tree().children(a)[0];
+        let f2 = m.doc.tree().children(d2)[0];
+        assert!(m.is_expanded(d2) && !m.is_expanded(f2));
+        assert_eq!(m.selection(), Some(d2));
+
+        // 沒有移動。
+        assert_eq!(m.drop_nodes(&[d], d, &point(c, 0), false), None);
     }
 
     #[test]

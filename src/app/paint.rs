@@ -1,10 +1,11 @@
 //! 依排版結果繪製（§7.7）。座標都是圖座標，加上 `origin` 換成視窗座標。
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use gpui_kit::*;
 
-use crate::interaction::{Zone, ZoneKind};
+use crate::interaction::DropPoint;
 use crate::layout::{BoxKind, LBox, Layout, Rect};
 use crate::tree::{NodeId, TaskState};
 
@@ -20,7 +21,6 @@ pub(super) const LEVEL_COLORS: [[(u8, u8, u8); 2]; 6] = [
     [(223, 246, 240), (153, 224, 208)],
     [(236, 246, 223), (196, 224, 153)],
 ];
-const DIMMED: (u8, u8, u8) = (170, 170, 170);
 pub const ACCENT: (u8, u8, u8) = (0, 120, 215);
 /// 勾選框（CascadeCheckBox 的配色）：框線、空框底色、填滿的藍。
 pub(super) const CHECK_BORDER: (u8, u8, u8) = (0x62, 0x62, 0x62);
@@ -37,6 +37,8 @@ pub(super) const CHECK_RADIUS: f32 = 2.5;
 pub(super) const CHECK_BAR: [(f32, f32); 2] = [(3.5, 6.5), (9.5, 6.5)];
 pub(super) const CHECK_MARK: [(f32, f32); 3] = [(3.5, 6.75), (5.5, 8.75), (9.5, 4.75)];
 const GHOST_OPACITY: f32 = 0.45;
+/// 跟著游標走的子樹：真的半透明，看得到底下的節點。
+const DRAG_OPACITY: f32 = 0.6;
 
 pub fn color(c: (u8, u8, u8)) -> Hsla {
     Rgba {
@@ -138,29 +140,39 @@ pub struct PaintInput<'a> {
     pub layout: &'a Layout,
     pub origin: Point<Pixels>,
     pub marks: &'a HashSet<NodeId>,
-    pub show_marks: bool,
     pub marquee: Option<Rect>,
-    /// 拖曳中：目標節點的方塊（視窗座標以 `zone_origin` 換算）、插入區塊、啟用中的區塊。
-    pub drop: Option<DropPaint<'a>>,
+    pub drag: Option<&'a DragPaint>,
 }
 
-pub struct DropPaint<'a> {
-    pub target: Rect,
-    pub zones: &'a [Zone],
-    pub active: Option<ZoneKind>,
+/// 拖曳中的畫面。
+pub struct DragPaint {
+    /// 被拖的節點與所有子孫。
+    pub subtree: Rc<HashSet<NodeId>>,
+    /// 複製時原節點照畫；搬移時原位留白。
+    pub copy: bool,
+    /// 被拖的子樹畫在這個原點上（視窗座標）。
     pub origin: Point<Pixels>,
+    pub drop: Option<DropPoint>,
+    pub active: bool,
 }
 
 pub fn paint(input: &PaintInput, window: &mut Window, cx: &mut App) {
     let layout = input.layout;
     let o = input.origin;
     let s = layout.scale;
+    let dragged = |b: &LBox| {
+        input
+            .drag
+            .is_some_and(|d| b.node.is_some_and(|n| d.subtree.contains(&n)))
+    };
+    // 搬移中的節點已經離開原位。
+    let left = |b: &LBox| input.drag.is_some_and(|d| !d.copy) && dragged(b);
 
     // 不透明的連線與方塊，再畫半透明的（預先和白色混色）。
     for pass_translucent in [false, true] {
         for &(p, c) in &layout.edges {
             let child = &layout.boxes[c];
-            if child.translucent() != pass_translucent {
+            if child.translucent() != pass_translucent || left(child) {
                 continue;
             }
             let parent = &layout.boxes[p];
@@ -174,44 +186,24 @@ pub fn paint(input: &PaintInput, window: &mut Window, cx: &mut App) {
         for b in layout
             .boxes
             .iter()
-            .filter(|b| b.translucent() == pass_translucent)
+            .filter(|b| b.translucent() == pass_translucent && !left(b))
         {
-            paint_box(b, layout, o, window, cx);
+            paint_box(b, layout, o, 1.0, window, cx);
         }
     }
 
-    if input.show_marks {
-        for b in layout.boxes.iter().filter(|b| b.kind == BoxKind::Normal) {
-            if b.node.is_some_and(|n| input.marks.contains(&n)) {
-                let bounds = snap(bounds_of(b.rect, o), window);
-                window.paint_quad(fill(bounds, color_a(ACCENT, 80.0 / 255.0)));
-                let outer = snap_inflate(bounds_of(b.rect, o), 2.0, window);
-                window.paint_quad(quad(
-                    outer,
-                    px(0.),
-                    transparent_black(),
-                    px(2.),
-                    color(ACCENT),
-                    BorderStyle::Solid,
-                ));
-            }
-        }
+    // 拖曳中只標示會被帶走的節點，其他多選暫時不畫。
+    let marked = |b: &LBox| {
+        b.kind == BoxKind::Normal
+            && b.node.is_some_and(|n| input.marks.contains(&n))
+            && (input.drag.is_none() || dragged(b))
+    };
+    for b in layout.boxes.iter().filter(|b| marked(b) && !left(b)) {
+        paint_mark(b.rect, o, window);
     }
-
     // 選取框最後畫，不被半透明圖層蓋住。
-    for b in layout.boxes.iter().filter(|b| b.selected) {
-        // 擴的距離取整數裝置像素，四邊間隙一致。
-        let sf = window.scale_factor();
-        let d = ((1.5 / 2.0 * s + 1.0 + 2.0) * sf).round() / sf;
-        let r = snap_inflate(bounds_of(b.rect, o), d, window);
-        window.paint_quad(quad(
-            r,
-            px(0.),
-            transparent_black(),
-            px(2.),
-            color((255, 0, 0)),
-            BorderStyle::Solid,
-        ));
+    for b in layout.boxes.iter().filter(|b| b.selected && !left(b)) {
+        paint_selection(b.rect, s, o, window);
     }
 
     if let Some(m) = input.marquee {
@@ -226,9 +218,59 @@ pub fn paint(input: &PaintInput, window: &mut Window, cx: &mut App) {
         ));
     }
 
-    if let Some(d) = &input.drop {
-        paint_drop(d, window);
+    if let Some(d) = input.drag {
+        for &(p, c) in &layout.edges {
+            let (parent, child) = (&layout.boxes[p], &layout.boxes[c]);
+            if dragged(parent) && dragged(child) {
+                let line = black().opacity(DRAG_OPACITY);
+                let width = 1.2 * s.max(0.5);
+                paint_edge(parent.rect, child.rect, d.origin, width, line, window);
+            }
+        }
+        for b in layout.boxes.iter().filter(|b| dragged(b)) {
+            paint_box(b, layout, d.origin, DRAG_OPACITY, window, cx);
+            if marked(b) && !d.copy {
+                paint_mark(b.rect, d.origin, window);
+            }
+            if b.selected && !d.copy {
+                paint_selection(b.rect, s, d.origin, window);
+            }
+        }
+        if let Some(p) = &d.drop {
+            paint_drop(p, d.active, o, window);
+        }
     }
+}
+
+/// 多選標示。
+fn paint_mark(r: Rect, o: Point<Pixels>, window: &mut Window) {
+    let bounds = snap(bounds_of(r, o), window);
+    window.paint_quad(fill(bounds, color_a(ACCENT, 80.0 / 255.0)));
+    let outer = snap_inflate(bounds_of(r, o), 2.0, window);
+    window.paint_quad(quad(
+        outer,
+        px(0.),
+        transparent_black(),
+        px(2.),
+        color(ACCENT),
+        BorderStyle::Solid,
+    ));
+}
+
+/// 選取框。
+fn paint_selection(r: Rect, s: f32, o: Point<Pixels>, window: &mut Window) {
+    // 擴的距離取整數裝置像素，四邊間隙一致。
+    let sf = window.scale_factor();
+    let d = ((1.5 / 2.0 * s + 1.0 + 2.0) * sf).round() / sf;
+    let r = snap_inflate(bounds_of(r, o), d, window);
+    window.paint_quad(quad(
+        r,
+        px(0.),
+        transparent_black(),
+        px(2.),
+        color((255, 0, 0)),
+        BorderStyle::Solid,
+    ));
 }
 
 fn paint_edge(from: Rect, to: Rect, o: Point<Pixels>, width: f32, line: Hsla, window: &mut Window) {
@@ -243,19 +285,21 @@ fn paint_edge(from: Rect, to: Rect, o: Point<Pixels>, width: f32, line: Hsla, wi
     }
 }
 
-fn paint_box(b: &LBox, layout: &Layout, o: Point<Pixels>, window: &mut Window, cx: &mut App) {
+/// `alpha` 是整個方塊的不透明度（拖曳中的子樹小於 1）。
+fn paint_box(
+    b: &LBox,
+    layout: &Layout,
+    o: Point<Pixels>,
+    alpha: f32,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let s = layout.scale;
     let pair = LEVEL_COLORS[b.depth % 6];
     let base = color(if b.color_b { pair[1] } else { pair[0] });
     let (mut bg, mut border, mut text, style) = match b.kind {
-        BoxKind::Normal | BoxKind::Ghost => (base, border_of(base), black(), BorderStyle::Solid),
+        BoxKind::Normal => (base, border_of(base), black(), BorderStyle::Solid),
         BoxKind::Placeholder => (white(), border_of(base), black(), BorderStyle::Dashed),
-        BoxKind::Leaving => (
-            toward_white(base, 0.6),
-            color(DIMMED),
-            color(DIMMED),
-            BorderStyle::Dashed,
-        ),
     };
     if b.translucent() {
         let t = 1.0 - GHOST_OPACITY;
@@ -263,6 +307,10 @@ fn paint_box(b: &LBox, layout: &Layout, o: Point<Pixels>, window: &mut Window, c
         border = toward_white(border, t);
         text = toward_white(text, t);
     }
+    bg = bg.opacity(alpha);
+    border = border.opacity(alpha);
+    text = text.opacity(alpha);
+    let paper_color = white().opacity(alpha);
     let bounds = snap(bounds_of(b.rect, o), window);
     let radius = if b.rounded { px(6.0 * s) } else { px(0.) };
     window.paint_quad(quad(
@@ -290,11 +338,12 @@ fn paint_box(b: &LBox, layout: &Layout, o: Point<Pixels>, window: &mut Window, c
     let done = b.task == Some(TaskState::Done);
     let name_color = if done {
         let c = color(DONE_TEXT);
-        if b.translucent() {
+        let c = if b.translucent() {
             toward_white(c, 1.0 - GHOST_OPACITY)
         } else {
             c
-        }
+        };
+        c.opacity(alpha)
     } else {
         text
     };
@@ -311,12 +360,19 @@ fn paint_box(b: &LBox, layout: &Layout, o: Point<Pixels>, window: &mut Window, c
     }
 
     if let (Some(c), Some(task)) = (b.check, b.task) {
-        paint_check(c, task, b.derived, b.translucent(), o, window);
+        paint_check(c, task, b.derived, b.translucent(), alpha, o, window);
     }
 
     if let Some(e) = b.expander {
         let r = bounds_of(e, o);
-        window.paint_quad(quad(r, px(0.), white(), px(1.), border, BorderStyle::Solid));
+        window.paint_quad(quad(
+            r,
+            px(0.),
+            paper_color,
+            px(1.),
+            border,
+            BorderStyle::Solid,
+        ));
         let pad = 2.0 * s.max(0.5);
         let cx_ = e.x + e.w / 2.0;
         let cy = e.y + e.h / 2.0;
@@ -342,7 +398,7 @@ fn paint_box(b: &LBox, layout: &Layout, o: Point<Pixels>, window: &mut Window, c
         paper.line_to(point(o.x + px(d.x), o.y + px(d.bottom())));
         paper.close();
         if let Ok(p) = paper.build() {
-            window.paint_path(p, white());
+            window.paint_path(p, paper_color);
         }
         let mut outline = PathBuilder::stroke(px(1.0));
         outline.move_to(point(o.x + px(d.x), o.y + px(d.y)));
@@ -363,22 +419,6 @@ fn paint_box(b: &LBox, layout: &Layout, o: Point<Pixels>, window: &mut Window, c
             window.paint_path(p, border);
         }
     }
-
-    if b.kind == BoxKind::Leaving {
-        let inset = 3.0f32.min(b.rect.w.min(b.rect.h) / 4.0);
-        let r = b.rect;
-        let mut x = PathBuilder::stroke(px(1.8));
-        x.move_to(point(o.x + px(r.x + inset), o.y + px(r.y + inset)));
-        x.line_to(point(
-            o.x + px(r.right() - inset),
-            o.y + px(r.bottom() - inset),
-        ));
-        x.move_to(point(o.x + px(r.right() - inset), o.y + px(r.y + inset)));
-        x.line_to(point(o.x + px(r.x + inset), o.y + px(r.bottom() - inset)));
-        if let Ok(p) = x.build() {
-            window.paint_path(p, color((255, 0, 0)));
-        }
-    }
 }
 
 /// TaskNode 勾選框：To Do 空框；On Going 藍底白橫線；Done 藍底白勾。
@@ -388,17 +428,19 @@ fn paint_check(
     task: TaskState,
     derived: bool,
     faded: bool,
+    alpha: f32,
     o: Point<Pixels>,
     window: &mut Window,
 ) {
     let u = c.w / CHECK_DESIGN;
     let tone = |rgb: (u8, u8, u8)| {
         let h = color(rgb);
-        if faded {
+        let h = if faded {
             toward_white(h, 1.0 - GHOST_OPACITY)
         } else {
             h
-        }
+        };
+        h.opacity(alpha)
     };
     if task == TaskState::ToDo || derived {
         let inner = c.inflate(-0.5 * u);
@@ -452,56 +494,30 @@ fn paint_check(
     }
 }
 
-fn paint_drop(d: &DropPaint, window: &mut Window) {
-    let o = d.origin;
-    let strong = d.active.is_some();
-    let ring = bounds_of(d.target.inflate(if strong { 3.0 } else { 2.0 }), o);
+/// 落點的十字圓標；`active` 時反白。
+fn paint_drop(d: &DropPoint, active: bool, o: Point<Pixels>, window: &mut Window) {
+    let circle = Rect::new(d.x - d.dia / 2.0, d.y - d.dia / 2.0, d.dia, d.dia);
+    let (back, plus) = if active {
+        (color(ACCENT), white())
+    } else {
+        (white(), color(ACCENT))
+    };
     window.paint_quad(quad(
-        ring,
-        px(3.),
-        transparent_black(),
-        px(if strong { 2.5 } else { 1.5 }),
-        color_a(ACCENT, if strong { 1.0 } else { 0.5 }),
+        bounds_of(circle, o),
+        px(d.dia / 2.0),
+        back,
+        px(1.5),
+        color(ACCENT),
         BorderStyle::Solid,
     ));
-    for z in d.zones {
-        let active = d.active == Some(z.kind);
-        let r = bounds_of(z.rect, o);
-        window.paint_quad(quad(
-            r,
-            px(4.),
-            color_a(ACCENT, if active { 0.18 } else { 0.07 }),
-            px(1.),
-            color_a(ACCENT, if active { 1.0 } else { 0.6 }),
-            BorderStyle::Dashed,
-        ));
-        let dia = (z.rect.h.min(z.rect.w) * 0.7).min(16.0);
-        if dia < 7.0 {
-            continue;
-        }
-        let c = point(z.rect.x + z.rect.w / 2.0, z.rect.y + z.rect.h / 2.0);
-        let circle = Rect::new(c.x - dia / 2.0, c.y - dia / 2.0, dia, dia);
-        let (fill_c, plus) = if active {
-            (color(ACCENT), white())
-        } else {
-            (white(), color_a(ACCENT, 0.7))
-        };
-        window.paint_quad(quad(
-            bounds_of(circle, o),
-            px(dia / 2.0),
-            fill_c,
-            px(1.),
-            color_a(ACCENT, 0.8),
-            BorderStyle::Solid,
-        ));
-        let arm = dia * 0.28;
-        let mut p = PathBuilder::stroke(px(1.5));
-        p.move_to(point(o.x + px(c.x - arm), o.y + px(c.y)));
-        p.line_to(point(o.x + px(c.x + arm), o.y + px(c.y)));
-        p.move_to(point(o.x + px(c.x), o.y + px(c.y - arm)));
-        p.line_to(point(o.x + px(c.x), o.y + px(c.y + arm)));
-        if let Ok(path) = p.build() {
-            window.paint_path(path, plus);
-        }
+    let arm = d.dia * 0.28;
+    let at = |x: f32, y: f32| point(o.x + px(x), o.y + px(y));
+    let mut p = PathBuilder::stroke(px(1.5));
+    p.move_to(at(d.x - arm, d.y));
+    p.line_to(at(d.x + arm, d.y));
+    p.move_to(at(d.x, d.y - arm));
+    p.line_to(at(d.x, d.y + arm));
+    if let Ok(path) = p.build() {
+        window.paint_path(path, plus);
     }
 }

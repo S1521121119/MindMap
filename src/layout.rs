@@ -22,7 +22,6 @@ pub const EXPANDER_SIZE: f32 = 9.0;
 pub const EXPANDER_GAP: f32 = 6.0;
 pub const EXPANDER_RIGHT: f32 = 5.0;
 pub const EXPANDER_HIT_MARGIN: f32 = 2.0;
-pub const DROP_ZONE_CLEARANCE: f32 = 8.0;
 /// TaskNode 勾選框（參考 CascadeCheckBox 的 13×13）。
 pub const CHECK_SIZE: f32 = 13.0;
 pub const CHECK_GAP: f32 = 4.0;
@@ -117,34 +116,9 @@ impl Rect {
     pub fn intersects(&self, o: &Rect) -> bool {
         self.x < o.right() && o.x < self.right() && self.y < o.bottom() && o.y < self.bottom()
     }
-    pub fn distance_to(&self, x: f32, y: f32) -> f32 {
-        let dx = (self.x - x).max(0.0).max(x - self.right());
-        let dy = (self.y - y).max(0.0).max(y - self.bottom());
-        (dx * dx + dy * dy).sqrt()
-    }
     fn scaled(&self, s: f32) -> Rect {
         Rect::new(self.x * s, self.y * s, self.w * s, self.h * s)
     }
-}
-
-/// 拖曳預覽要在目標節點旁預留的方向。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Reserve {
-    pub above: bool,
-    pub below: bool,
-    pub right: bool,
-}
-
-/// §7.6 的輸入。
-#[derive(Clone, Debug, PartialEq)]
-pub struct MovePreview {
-    pub parent: NodeId,
-    /// 依移動前的順序算的位置。
-    pub position: usize,
-    pub moving: Vec<NodeId>,
-    pub copy: bool,
-    pub target: NodeId,
-    pub reserve: Reserve,
 }
 
 pub struct Options<'a> {
@@ -154,7 +128,6 @@ pub struct Options<'a> {
     pub show_child_count: bool,
     pub zoom: f32,
     pub placeholder: Option<(NodeId, usize)>,
-    pub preview: Option<&'a MovePreview>,
     pub is_cut: &'a dyn Fn(NodeId) -> bool,
     pub has_doc: &'a dyn Fn(NodeId) -> bool,
     /// 100% 縮放下的字寬。
@@ -167,13 +140,11 @@ pub struct Options<'a> {
 pub enum BoxKind {
     Normal,
     Placeholder,
-    Ghost,
-    Leaving,
 }
 
 #[derive(Clone, Debug)]
 pub struct LBox {
-    /// 佔位方塊為 None；幽靈指向原本的節點。
+    /// 佔位方塊為 None。
     pub node: Option<NodeId>,
     pub kind: BoxKind,
     pub rect: Rect,
@@ -204,7 +175,7 @@ pub struct LBox {
 
 impl LBox {
     pub fn translucent(&self) -> bool {
-        self.cut || self.faded || self.kind == BoxKind::Ghost
+        self.cut || self.faded
     }
     /// 文字第 i 行的頂端。
     pub fn line_top(&self, i: usize, layout: &Layout) -> f32 {
@@ -224,12 +195,12 @@ pub struct Layout {
     pub boxes: Vec<LBox>,
     /// (父方塊, 子方塊)。
     pub edges: Vec<(usize, usize)>,
-    /// 一般節點（含離開中）→ 方塊索引。
+    /// 一般節點 → 方塊索引。
     pub index: HashMap<NodeId, usize>,
 }
 
 impl Layout {
-    /// 一般節點（非佔位、非幽靈）的方塊。
+    /// 一般節點（非佔位）的方塊。
     pub fn box_of(&self, node: NodeId) -> Option<&LBox> {
         self.index.get(&node).map(|&i| &self.boxes[i])
     }
@@ -245,9 +216,10 @@ impl Layout {
             .collect()
     }
     pub fn hit_box(&self, x: f32, y: f32) -> Option<&LBox> {
-        self.boxes.iter().rev().find(|b| {
-            b.kind != BoxKind::Placeholder && b.kind != BoxKind::Ghost && b.rect.contains(x, y)
-        })
+        self.boxes
+            .iter()
+            .rev()
+            .find(|b| b.kind != BoxKind::Placeholder && b.rect.contains(x, y))
     }
     pub fn hit_expander(&self, x: f32, y: f32) -> Option<NodeId> {
         let m = EXPANDER_HIT_MARGIN * self.scale;
@@ -334,6 +306,9 @@ struct DNode {
     parent: Option<usize>,
 }
 
+/// 節點（佔位為 None）、種類、編號（第幾個、總數）。
+type Entry = (Option<NodeId>, BoxKind, Option<(usize, usize)>);
+
 struct Builder<'a, 'b> {
     tree: &'a Tree,
     o: &'a Options<'b>,
@@ -342,14 +317,8 @@ struct Builder<'a, 'b> {
 }
 
 impl Builder<'_, '_> {
-    fn leaving(&self, n: NodeId) -> bool {
-        self.o
-            .preview
-            .is_some_and(|p| !p.copy && p.moving.contains(&n))
-    }
-
-    /// 某父節點底下畫出來的子項目清單（含幽靈、佔位），以及編號資訊。
-    fn entries(&self, parent: NodeId) -> Vec<(Option<NodeId>, BoxKind, Option<(usize, usize)>)> {
+    /// 某父節點底下畫出來的子項目清單（含佔位），以及編號資訊。
+    fn entries(&self, parent: NodeId) -> Vec<Entry> {
         let all_kids = self.tree.children(parent);
         // 篩掉的節點當作不存在（編號也跳過）。
         let kids: Vec<NodeId> = all_kids
@@ -357,84 +326,22 @@ impl Builder<'_, '_> {
             .copied()
             .filter(|c| !self.hidden.contains(c))
             .collect();
-        let mut list: Vec<(Option<NodeId>, BoxKind)> = kids
+        let mut list: Vec<_> = kids
             .iter()
-            .map(|&c| {
-                (
-                    Some(c),
-                    if self.leaving(c) {
-                        BoxKind::Leaving
-                    } else {
-                        BoxKind::Normal
-                    },
-                )
-            })
+            .enumerate()
+            .map(|(i, &c)| (Some(c), BoxKind::Normal, Some((i + 1, kids.len()))))
             .collect();
-        let insert_at = |pos: usize,
-                         items: Vec<(Option<NodeId>, BoxKind)>,
-                         list: &mut Vec<(Option<NodeId>, BoxKind)>| {
+        if let Some((_, pos)) = self.o.placeholder.filter(|(pp, _)| *pp == parent) {
             // 插在原樹第 pos 個子節點（略過藏起來的）之前。
             let idx = all_kids
                 .get(pos..)
                 .unwrap_or_default()
                 .iter()
-                .find_map(|k| list.iter().position(|(n, _)| *n == Some(*k)))
-                .unwrap_or(list.len());
-            for (i, it) in items.into_iter().enumerate() {
-                list.insert(idx + i, it);
-            }
-        };
-        if let Some(p) = self.o.preview.filter(|p| p.parent == parent) {
-            insert_at(
-                p.position,
-                p.moving
-                    .iter()
-                    .map(|&m| (Some(m), BoxKind::Ghost))
-                    .collect(),
-                &mut list,
-            );
+                .find_map(|k| kids.iter().position(|n| n == k))
+                .unwrap_or(kids.len());
+            list.insert(idx, (None, BoxKind::Placeholder, None));
         }
-        if let Some((pp, pos)) = self.o.placeholder.filter(|(pp, _)| *pp == parent) {
-            let _ = pp;
-            insert_at(pos, vec![(None, BoxKind::Placeholder)], &mut list);
-        }
-        let orig_total = kids.len();
-        let new_total = list
-            .iter()
-            .filter(|(_, k)| matches!(k, BoxKind::Normal | BoxKind::Ghost))
-            .count();
-        let mut counter = 0;
-        list.into_iter()
-            .map(|(n, k)| {
-                let number = match k {
-                    BoxKind::Placeholder => None,
-                    BoxKind::Leaving => n.map(|n| {
-                        let i = kids.iter().position(|&k| k == n).unwrap_or(0);
-                        (i + 1, orig_total)
-                    }),
-                    _ => {
-                        counter += 1;
-                        Some((counter, new_total))
-                    }
-                };
-                (n, k, number)
-            })
-            .collect()
-    }
-
-    fn child_count(&self, n: NodeId) -> usize {
-        let base = self
-            .tree
-            .children(n)
-            .iter()
-            .filter(|&&c| !self.leaving(c))
-            .count();
-        let added = self
-            .o
-            .preview
-            .filter(|p| p.parent == n)
-            .map_or(0, |p| p.moving.len());
-        base + added
+        list
     }
 
     fn build(
@@ -443,47 +350,21 @@ impl Builder<'_, '_> {
         parent_idx: Option<usize>,
         depth: usize,
         column: usize,
-        ghost: bool,
         cut: bool,
     ) -> Vec<usize> {
-        let entries: Vec<(Option<NodeId>, BoxKind, Option<(usize, usize)>)> = if ghost {
-            // 幽靈的子孫：原本的子節點，全部是幽靈。
-            let kids = self.tree.children(parent_node);
-            kids.iter()
-                .enumerate()
-                .map(|(i, &c)| (Some(c), BoxKind::Ghost, Some((i + 1, kids.len()))))
-                .collect()
-        } else {
-            self.entries(parent_node)
-        };
         let mut out = Vec::new();
-        for (node, kind, number) in entries {
+        for (node, kind, number) in self.entries(parent_node) {
             let idx = self.nodes.len();
             let (has_kids, child_count, expanded) = match node {
                 Some(n) => {
-                    let has = if kind == BoxKind::Ghost {
-                        self.tree.has_children(n)
-                    } else {
-                        self.tree
-                            .children(n)
-                            .iter()
-                            .any(|c| !self.hidden.contains(c))
-                    };
-                    let count = if kind == BoxKind::Ghost {
-                        self.tree.children(n).len()
-                    } else {
-                        self.child_count(n)
-                    };
-                    let forced = self
-                        .o
-                        .preview
-                        .is_some_and(|p| p.parent == n && kind != BoxKind::Ghost)
-                        || self.o.placeholder.is_some_and(|(pp, _)| pp == n);
-                    (
-                        has,
-                        count,
-                        has && ((self.o.is_expanded)(n) || forced) || forced,
-                    )
+                    let has = self
+                        .tree
+                        .children(n)
+                        .iter()
+                        .any(|c| !self.hidden.contains(c));
+                    let count = self.tree.children(n).len();
+                    let forced = self.o.placeholder.is_some_and(|(pp, _)| pp == n);
+                    (has, count, forced || has && (self.o.is_expanded)(n))
                 }
                 None => (false, 0, false),
             };
@@ -492,11 +373,7 @@ impl Builder<'_, '_> {
             self.nodes.push(DNode {
                 node,
                 kind,
-                depth: if kind == BoxKind::Ghost && !ghost {
-                    self.tree.depth(parent_node) + 1
-                } else {
-                    depth
-                },
+                depth,
                 column,
                 number: if self.o.show_index { number } else { None },
                 child_count,
@@ -507,15 +384,7 @@ impl Builder<'_, '_> {
                 parent: parent_idx,
             });
             if let (Some(n), true) = (node, expanded) {
-                let child_ghost = kind == BoxKind::Ghost;
-                let kids = self.build(
-                    n,
-                    Some(idx),
-                    self.nodes[idx].depth + 1,
-                    column + 1,
-                    child_ghost,
-                    is_cut,
-                );
+                let kids = self.build(n, Some(idx), depth + 1, column + 1, is_cut);
                 self.nodes[idx].children = kids;
             }
             out.push(idx);
@@ -529,11 +398,7 @@ impl Builder<'_, '_> {
 pub fn layout(tree: &Tree, o: &Options) -> Layout {
     let line_height = o.line_height.ceil();
     let line_box_h = line_height + 2.0 * PADDING_Y;
-    let drop_gap = (line_box_h * 0.1).min(2.0);
-    let mut level_gap = MIN_LEVEL_GAP.max(line_box_h);
-    if o.preview.is_some_and(|p| p.reserve.right) {
-        level_gap = level_gap.max(drop_gap + line_box_h + DROP_ZONE_CLEARANCE);
-    }
+    let level_gap = MIN_LEVEL_GAP.max(line_box_h);
 
     let mut b = Builder {
         tree,
@@ -541,7 +406,7 @@ pub fn layout(tree: &Tree, o: &Options) -> Layout {
         nodes: Vec::new(),
         hidden: o.task_filter.hidden(tree),
     };
-    let tops = b.build(ROOT, None, 1, 0, false, false);
+    let tops = b.build(ROOT, None, 1, 0, false);
     let nodes = b.nodes;
     if nodes.is_empty() {
         return Layout {
@@ -651,8 +516,6 @@ pub fn layout(tree: &Tree, o: &Options) -> Layout {
     let width = x - level_gap + MARGIN;
 
     // 垂直位置。
-    let clearance = (drop_gap + line_box_h * 0.75 + 8.0 - ROW_GAP).max(0.0);
-    let target = o.preview.map(|p| (p.target, p.reserve));
     let mut tops_y = vec![0f32; nodes.len()];
     let box_h = |i: usize| texts[i].1.len().max(1) as f32 * line_height + 2.0 * PADDING_Y;
 
@@ -669,22 +532,11 @@ pub fn layout(tree: &Tree, o: &Options) -> Layout {
         nodes: &[DNode],
         tops_y: &mut [f32],
         box_h: &dyn Fn(usize) -> f32,
-        target: Option<(NodeId, Reserve)>,
-        clearance: f32,
     ) -> f32 {
         let h = box_h(i);
-        let reserve = target
-            .filter(|(t, _)| nodes[i].node == Some(*t) && nodes[i].kind != BoxKind::Ghost)
-            .map(|(_, r)| r);
-        let (above, below) = reserve.map_or((0.0, 0.0), |r| {
-            (
-                if r.above { clearance } else { 0.0 },
-                if r.below { clearance } else { 0.0 },
-            )
-        });
         if nodes[i].children.is_empty() {
-            tops_y[i] = top + above;
-            return top + above + h + below;
+            tops_y[i] = top;
+            return top + h;
         }
         let mut cursor = top;
         let mut bottom = top;
@@ -692,20 +544,18 @@ pub fn layout(tree: &Tree, o: &Options) -> Layout {
             if k > 0 {
                 cursor = bottom + ROW_GAP;
             }
-            bottom = place(c, cursor, nodes, tops_y, box_h, target, clearance);
+            bottom = place(c, cursor, nodes, tops_y, box_h);
         }
         let first = nodes[i].children[0];
         let last = *nodes[i].children.last().unwrap_or(&first);
         let center = (tops_y[first] + box_h(first) / 2.0 + tops_y[last] + box_h(last) / 2.0) / 2.0;
         tops_y[i] = center - h / 2.0;
-        let need_top = top + above;
-        if tops_y[i] < need_top {
-            let dy = need_top - tops_y[i];
+        if tops_y[i] < top {
+            let dy = top - tops_y[i];
             shift(nodes, tops_y, i, dy);
             bottom += dy;
         }
-        let box_bottom = tops_y[i] + h;
-        bottom.max(box_bottom + below)
+        bottom.max(tops_y[i] + h)
     }
 
     let mut cursor = MARGIN;
@@ -714,7 +564,7 @@ pub fn layout(tree: &Tree, o: &Options) -> Layout {
         if k > 0 {
             cursor = bottom + ROW_GAP;
         }
-        bottom = place(t, cursor, &nodes, &mut tops_y, &box_h, target, clearance);
+        bottom = place(t, cursor, &nodes, &mut tops_y, &box_h);
     }
     let height = bottom + MARGIN;
 
@@ -743,13 +593,6 @@ pub fn layout(tree: &Tree, o: &Options) -> Layout {
     }
 
     let selected = o.selected;
-    let sel_in_moving = o.preview.is_some_and(|p| {
-        selected.is_some_and(|s| {
-            p.moving
-                .iter()
-                .any(|&m| m == s || tree.is_descendant_of(s, m))
-        })
-    });
     let mut boxes = Vec::with_capacity(nodes.len());
     let mut edges = Vec::new();
     for (i, n) in nodes.iter().enumerate() {
@@ -778,13 +621,7 @@ pub fn layout(tree: &Tree, o: &Options) -> Layout {
                 DOC_ICON_HEIGHT,
             )
         });
-        let is_sel = n.node.is_some()
-            && n.node == selected
-            && match n.kind {
-                BoxKind::Ghost => sel_in_moving,
-                BoxKind::Normal | BoxKind::Leaving => !sel_in_moving,
-                BoxKind::Placeholder => false,
-            };
+        let is_sel = n.node.is_some() && n.node == selected;
         let task = n.node.and_then(|id| tree.task(id));
         let check = task.filter(|_| n.kind != BoxKind::Placeholder).map(|_| {
             let top = rect.y + PADDING_Y + (line_height - CHECK_SIZE) / 2.0;
@@ -822,7 +659,7 @@ pub fn layout(tree: &Tree, o: &Options) -> Layout {
     let index = boxes
         .iter()
         .enumerate()
-        .filter(|(_, b)| matches!(b.kind, BoxKind::Normal | BoxKind::Leaving))
+        .filter(|(_, b)| b.kind == BoxKind::Normal)
         .filter_map(|(i, b)| b.node.map(|n| (n, i)))
         .collect();
     Layout {
@@ -859,7 +696,6 @@ mod tests {
             show_child_count: false,
             zoom: 1.0,
             placeholder: None,
-            preview: None,
             is_cut: no,
             has_doc: no,
             measure: m,
@@ -994,38 +830,6 @@ mod tests {
         assert_eq!(icons.len(), 2);
         assert_eq!(icons[0], icons[1]);
         assert_eq!(base.boxes[1].rect.w, l.boxes[1].rect.w);
-    }
-
-    #[test]
-    fn move_preview_marks_leaving_and_ghost() {
-        let t = sample();
-        let root = t.children(ROOT)[0];
-        let i1 = t.children(root)[0];
-        let i3 = t.children(root)[2];
-        let all = |_: NodeId| true;
-        let no = |_: NodeId| false;
-        let p = MovePreview {
-            parent: i3,
-            position: 2,
-            moving: vec![i1],
-            copy: false,
-            target: i3,
-            reserve: Reserve {
-                right: true,
-                ..Default::default()
-            },
-        };
-        let mut o = opts(&all, &no, &measure);
-        o.preview = Some(&p);
-        o.show_index = true;
-        let l = layout(&t, &o);
-        let leaving = l.boxes.iter().find(|b| b.kind == BoxKind::Leaving).unwrap();
-        assert_eq!(leaving.number.as_deref(), Some("<1>"));
-        let ghost = l.boxes.iter().find(|b| b.kind == BoxKind::Ghost).unwrap();
-        assert_eq!(ghost.number.as_deref(), Some("<3>"));
-        assert_eq!(ghost.depth, 3);
-        let i2box = l.box_of(t.children(root)[1]).unwrap();
-        assert_eq!(i2box.number.as_deref(), Some("<1>"));
     }
 
     fn task_sample() -> (Tree, [NodeId; 5]) {

@@ -461,7 +461,6 @@ mod tests {
             show_child_count: false,
             zoom: 1.0,
             placeholder: None,
-            preview: None,
             is_cut: &no,
             has_doc: &yes,
             measure: &measure,
