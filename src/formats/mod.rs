@@ -2,6 +2,7 @@
 
 pub mod csv;
 pub mod html;
+pub mod markdown;
 pub mod native;
 pub mod outline;
 pub mod tree_text;

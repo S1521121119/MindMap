@@ -5,6 +5,7 @@ mod files;
 mod html_export;
 mod image;
 mod ime;
+mod markdown_export;
 mod menu;
 mod minimap;
 mod paint;
@@ -190,9 +191,9 @@ pub struct MapView {
     line_height: f32,
     hover_node: bool,
     overlay: Option<files::Overlay>,
-    /// 匯出視窗正在顯示「複製成功」；數字是第幾次複製，讓舊的計時器不會提早關掉新的提示。
-    copied: Option<u64>,
-    copy_count: u64,
+    /// 正在顯示的成功提示（「複製成功」「存檔成功」）；數字是第幾次提示，讓舊的計時器不會提早關掉新的。
+    notice: Option<(u64, &'static str)>,
+    notice_count: u64,
     /// 正在小地圖上按住拖曳。
     minimap_drag: bool,
     /// `Alt` 鍵的狀態（功能表便捷鍵底線、單按 `Alt` 待命）。
@@ -215,8 +216,8 @@ impl MapView {
             line_height: (FONT_PX * 1.2).ceil(),
             hover_node: false,
             overlay: None,
-            copied: None,
-            copy_count: 0,
+            notice: None,
+            notice_count: 0,
             minimap_drag: false,
             alt: menu::AltState::Idle,
         };
@@ -755,6 +756,7 @@ impl MapView {
             Cmd::ExportText => self.export_text(None, window, cx),
             Cmd::ExportImage => self.export_image(true, None, window, cx),
             Cmd::ExportHtml => self.export_html(None, window, cx),
+            Cmd::ExportMarkdown => self.export_markdown(None, window, cx),
             Cmd::ExportTreeText => {
                 let part = Some(self.objects(target)).filter(|n| !n.is_empty());
                 self.export_text(part, window, cx);
@@ -768,6 +770,7 @@ impl MapView {
                         menu::Export::Csv => self.export_csv(part, window, cx),
                         menu::Export::Image => self.export_image(true, part, window, cx),
                         menu::Export::Html => self.export_html(part, window, cx),
+                        menu::Export::Markdown => self.export_markdown(part, window, cx),
                     }
                 }
             }
@@ -1671,7 +1674,9 @@ impl MapView {
         let m = k.modifiers;
         let key = k.key.as_str();
         if self.overlay.is_some() {
-            if self.doc_key(e, window, cx) || key == "escape" && self.close_overlay(window, cx) {
+            if self.doc_key(e, window, cx)
+                || self.markdown_key(e, window, cx)
+                || key == "escape" && self.close_overlay(window, cx) {
                 cx.stop_propagation();
             }
             return;
@@ -2320,6 +2325,12 @@ impl Render for MapView {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .child(self.status_text()),
+            )
+            // 視窗開著時提示顯示在視窗裡。
+            .children(
+                self.render_notice()
+                    .filter(|_| self.overlay.is_none())
+                    .map(|n| div().px(px(8.)).child(n)),
             )
             .child(div().h_full().w(px(1.)).bg(rgb(0xd0d0d0)))
             .child(

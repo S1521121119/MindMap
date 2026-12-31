@@ -7,14 +7,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::base::input::{Textarea, TextareaState};
+use gpui_kit::base::text::TextViewState;
 use gpui_kit::base::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::MapView;
-use super::doc_window::{DialogParts, DocWindow};
+use super::doc_window::{DialogParts, DocWindow, scroll_preview};
 use super::html_export::{self, HtmlJob};
 use super::image::{self, Png};
+use super::markdown_export::{self, MarkdownJob};
 use super::menu::Import;
 use crate::docs;
 use crate::document::{Document, UNTITLED};
@@ -24,11 +26,12 @@ use crate::tree::{NodeId, ROOT, Tree, Uid};
 /// 應用程式內的模態視窗。
 pub enum Overlay {
     Import(Import, Entity<TextareaState>),
-    /// 大綱或樹狀圖的預覽：唯讀、可選取、可捲動。
+    /// 大綱、樹狀圖或 Markdown 的預覽：唯讀、可選取、可捲動。
     Text {
         kind: TextExport,
         text: SharedString,
         input: Entity<TextareaState>,
+        markdown: Option<MarkdownPreview>,
     },
     /// 表格的預覽。
     Table(TablePreview),
@@ -41,14 +44,25 @@ pub enum Overlay {
     Doc(DocWindow),
 }
 
+/// 匯出 Markdown 的視窗比其他文字多一個預覽模式。
+pub struct MarkdownPreview {
+    /// 存檔時路徑要依存檔位置重寫，和畫面上的文字不同。
+    job: Rc<MarkdownJob>,
+    view: Entity<TextViewState>,
+    /// 正在看原始碼。
+    source: bool,
+}
+
 const TABLE_TITLE: &str = "匯出表格";
 const TABLE_ROW_H: f32 = 24.0;
 const TABLE_CELL_PAD: f32 = 8.0;
 const TABLE_MAX_COL_W: f32 = 320.0;
 /// 右邊與下面留給捲軸的空間，捲到底時不會蓋住內容。
 const TABLE_SCROLLBAR_ROOM: f32 = 14.0;
-/// 「複製成功」顯示多久。
-const COPIED_SHOWN: Duration = Duration::from_secs(2);
+const COPIED: &str = "✓ 複製成功";
+pub(super) const SAVED: &str = "✓ 存檔成功";
+/// 成功提示顯示多久。
+const NOTICE_SHOWN: Duration = Duration::from_secs(2);
 
 pub struct TablePreview {
     /// 第一列是表頭。
@@ -88,6 +102,7 @@ impl ScrollbarHandle for TableDown {
 pub enum TextExport {
     Outline,
     Tree,
+    Markdown,
 }
 
 impl TextExport {
@@ -95,8 +110,20 @@ impl TextExport {
         match self {
             TextExport::Outline => "匯出大綱",
             TextExport::Tree => "匯出樹狀圖",
+            TextExport::Markdown => "匯出 Markdown",
         }
     }
+    fn filters(self) -> &'static [(&'static str, &'static [&'static str])] {
+        match self {
+            TextExport::Markdown => &[("Markdown", &["md"]), ("所有檔案", &["*"])],
+            _ => &[("文字檔", &["txt"]), ("所有檔案", &["*"])],
+        }
+    }
+}
+
+/// 加上 BOM：讓 Excel 與舊版記事本認得是 UTF-8。
+fn with_bom(text: &str) -> Vec<u8> {
+    [b"\xEF\xBB\xBF", text.as_bytes()].concat()
 }
 
 /// 表格存檔的分隔符號：副檔名是 `.txt` 就用 Tab，其他用逗號。
@@ -398,7 +425,7 @@ impl MapView {
             self.relayout(window);
         }
         self.update_title(window);
-        cx.notify();
+        self.show_notice(SAVED, cx);
         true
     }
 
@@ -493,7 +520,7 @@ impl MapView {
                 (w.ceil() + 2.0 * TABLE_CELL_PAD + 2.0).min(TABLE_MAX_COL_W)
             })
             .collect();
-        self.copied = None;
+        self.notice = None;
         self.overlay = Some(Overlay::Table(TablePreview {
             rows: Rc::new(rows),
             widths: Rc::new(widths),
@@ -511,7 +538,7 @@ impl MapView {
     ) {
         self.commit_edit(false, window, cx);
         let text = outline::write(&self.export_tree(part.as_deref()));
-        self.open_text_preview(TextExport::Outline, text, window, cx);
+        self.open_text_preview(TextExport::Outline, text, None, window, cx);
     }
 
     pub(super) fn export_text(
@@ -522,13 +549,40 @@ impl MapView {
     ) {
         self.commit_edit(false, window, cx);
         let text = tree_text::write(&self.export_tree(part.as_deref()));
-        self.open_text_preview(TextExport::Tree, text, window, cx);
+        self.open_text_preview(TextExport::Tree, text, None, window, cx);
+    }
+
+    /// 匯出 Markdown：上方大綱、下方節點文件。讀不到的文件略過，並列出是哪些節點。
+    pub(super) fn export_markdown(
+        &mut self,
+        part: Option<Vec<NodeId>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_edit(false, window, cx);
+        let title = Path::new(&self.default_target("md").0)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let (job, failed) = MarkdownJob::read(
+            title,
+            self.export_tree(part.as_deref()),
+            self.docs_dir(),
+            &self.map.docs,
+        );
+        let kind = TextExport::Markdown;
+        self.open_text_preview(kind, job.text(None), Some(job), window, cx);
+        if !failed.is_empty() {
+            let msg = format!("讀不到下列節點的文件，已略過：\n{}", failed.join("\n"));
+            self.alert(kind.title(), &msg, window, cx, |_, _, _| {});
+        }
     }
 
     fn open_text_preview(
         &mut self,
         kind: TextExport,
         text: String,
+        markdown: Option<MarkdownJob>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -538,16 +592,26 @@ impl MapView {
             let mut state = TextareaState::new(window, cx).soft_wrap(false);
             state.set_editor_style(super::editor_style());
             state.set_scrollbar_renderer(Some(always_scrollbar()));
-            state.set_value(shown, window, cx);
+            state.set_value(shown.clone(), window, cx);
             state.set_readonly(true, cx);
             state
         });
-        input.update(cx, |s, cx| s.focus(window, cx));
-        self.copied = None;
+        let markdown = markdown.map(|job| MarkdownPreview {
+            job: Rc::new(job),
+            view: cx.new(|cx| TextViewState::markdown(&shown, cx)),
+            source: false,
+        });
+        if markdown.is_some() {
+            window.focus(&self.focus, cx);
+        } else {
+            input.update(cx, |s, cx| s.focus(window, cx));
+        }
+        self.notice = None;
         self.overlay = Some(Overlay::Text {
             kind,
             text: text.into(),
             input,
+            markdown,
         });
         cx.notify();
     }
@@ -555,19 +619,20 @@ impl MapView {
     /// 放上剪貼簿，並在視窗左下顯示「複製成功」一會兒。
     fn copy_export(&mut self, text: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.show_copied(cx);
+        self.show_notice(COPIED, cx);
     }
 
-    fn show_copied(&mut self, cx: &mut Context<Self>) {
-        self.copy_count += 1;
-        let id = self.copy_count;
-        self.copied = Some(id);
+    /// 顯示成功提示一會兒：有視窗時在視窗左下，沒有就在狀態列。
+    pub(super) fn show_notice(&mut self, text: &'static str, cx: &mut Context<Self>) {
+        self.notice_count += 1;
+        let id = self.notice_count;
+        self.notice = Some((id, text));
         cx.notify();
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(COPIED_SHOWN).await;
+            cx.background_executor().timer(NOTICE_SHOWN).await;
             let _ = this.update(cx, |this, cx| {
-                if this.copied == Some(id) {
-                    this.copied = None;
+                if this.notice.is_some_and(|(shown, _)| shown == id) {
+                    this.notice = None;
                     cx.notify();
                 }
             });
@@ -575,12 +640,85 @@ impl MapView {
         .detach();
     }
 
-    /// 另存文字檔（UTF-8 含 BOM）；`text` 依選好的路徑決定內容。
+    pub(super) fn render_notice(&self) -> Option<AnyElement> {
+        let (_, text) = self.notice?;
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .text_color(rgb(0x107c10))
+                .child(text)
+                .into_any_element(),
+        )
+    }
+
+    /// 匯出檔寫完之後：成功顯示提示，失敗跳警告。
+    fn export_saved(
+        &mut self,
+        title: &str,
+        result: Result<(), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(()) => self.show_notice(SAVED, cx),
+            Err(msg) => self.alert(title, &msg, window, cx, |_, _, _| {}),
+        }
+    }
+
+    /// 匯出 Markdown 的視窗切換預覽與原始碼。
+    fn toggle_markdown_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Overlay::Text {
+            input,
+            markdown: Some(m),
+            ..
+        }) = &mut self.overlay
+        {
+            m.source = !m.source;
+            if m.source {
+                input.update(cx, |s, cx| s.focus(window, cx));
+            } else {
+                window.focus(&self.focus, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// 匯出 Markdown 視窗的按鍵；回傳 true 表示處理了。
+    pub(super) fn markdown_key(
+        &mut self,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(Overlay::Text {
+            markdown: Some(m), ..
+        }) = &self.overlay
+        else {
+            return false;
+        };
+        let mods = e.keystroke.modifiers;
+        let key = e.keystroke.key.as_str();
+        if key == "p" && mods.control && !mods.shift && !mods.alt && !mods.platform {
+            // 按住不放的自動重複不算，免得來回切換。
+            if !e.is_held {
+                self.toggle_markdown_source(window, cx);
+            }
+            return true;
+        }
+        if m.source || mods.modified() || !scroll_preview(m.view.read(cx).list_state(), key) {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
+    /// 另存文字檔；`content` 依選好的路徑決定內容。
     fn save_text(
         &mut self,
         title: &'static str,
         filters: &'static [(&'static str, &'static [&'static str])],
-        text: impl FnOnce(&Path) -> String + 'static,
+        content: impl FnOnce(&Path) -> Vec<u8> + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -596,13 +734,10 @@ impl MapView {
                 dialog = dialog.set_directory(d);
             }
             if let Some(path) = dialog.save_file().await.map(|h| h.path().to_path_buf()) {
-                let mut bytes = vec![0xEF, 0xBB, 0xBF];
-                bytes.extend_from_slice(text(&path).as_bytes());
-                if let Err(msg) = docs::write_atomic(&path, &bytes) {
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        this.alert(title, &msg, window, cx, |_, _, _| {})
-                    });
-                }
+                let result = docs::write_atomic(&path, &content(&path));
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.export_saved(title, result, window, cx)
+                });
             }
         })
         .detach();
@@ -644,6 +779,7 @@ impl MapView {
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(png) if preview => {
                     let image = Arc::new(Image::from_bytes(ImageFormat::Png, png.bytes.clone()));
+                    this.notice = None;
                     this.overlay = Some(Overlay::Image {
                         png: Arc::new(png),
                         image,
@@ -775,11 +911,10 @@ impl MapView {
             if let Some(d) = dir {
                 dialog = dialog.set_directory(d);
             }
-            if let Some(path) = dialog.save_file().await.map(|h| h.path().to_path_buf())
-                && let Err(msg) = docs::write_atomic(&path, &bytes)
-            {
+            if let Some(path) = dialog.save_file().await.map(|h| h.path().to_path_buf()) {
+                let result = docs::write_atomic(&path, &bytes);
                 let _ = this.update_in(cx, |this, window, cx| {
-                    this.alert(title, &msg, window, cx, |_, _, _| {})
+                    this.export_saved(title, result, window, cx)
                 });
             }
         })
@@ -798,20 +933,7 @@ impl MapView {
                 }))
                 .into_any_element()
         };
-        let copied = || -> Vec<AnyElement> {
-            self.copied
-                .map(|_| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .text_color(rgb(0x107c10))
-                        .child("✓ 複製成功")
-                        .into_any_element()
-                })
-                .into_iter()
-                .collect()
-        };
-        let (title, body, left, buttons): DialogParts = match overlay {
+        let (title, body, mut left, buttons): DialogParts = match overlay {
             Overlay::Import(kind, input) => (
                 kind.title().to_string(),
                 div()
@@ -837,22 +959,43 @@ impl MapView {
                         .into_any_element(),
                 ],
             ),
-            Overlay::Text { kind, text, input } => {
-                let (kind, copy_text, save_text) = (*kind, text.clone(), text.clone());
-                (
-                    kind.title().to_string(),
-                    div()
-                        .flex_1()
-                        .min_h_0()
+            Overlay::Text {
+                kind,
+                text,
+                input,
+                markdown,
+            } => {
+                let job = markdown.as_ref().map(|m| m.job.clone());
+                let frame = div()
+                    .flex_1()
+                    .min_h_0()
+                    .border_1()
+                    .border_color(rgb(0xa0a0a0));
+                let body = match markdown {
+                    Some(m) if !m.source => frame
+                        .p(px(8.))
+                        .text_size(px(15.))
+                        .line_height(relative(1.6))
+                        .child(markdown_export::preview(&m.view)),
+                    _ => frame
                         .p(px(4.))
-                        .border_1()
-                        .border_color(rgb(0xa0a0a0))
                         .font_family(super::FONT_FAMILY)
                         .text_size(px(super::FONT_PX))
                         .line_height(px(super::FONT_PX * 1.3))
-                        .child(Textarea::new(input))
-                        .into_any_element(),
-                    copied(),
+                        .child(Textarea::new(input)),
+                };
+                let mode = markdown.as_ref().map(|m| {
+                    button("text-mode", if m.source { "預覽" } else { "原始碼" })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_markdown_source(window, cx)
+                        }))
+                        .into_any_element()
+                });
+                let (kind, copy_text, save_text) = (*kind, text.clone(), text.clone());
+                (
+                    kind.title().to_string(),
+                    body.into_any_element(),
+                    mode.into_iter().collect(),
                     vec![
                         button("text-copy", "複製")
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -861,11 +1004,15 @@ impl MapView {
                             .into_any_element(),
                         button("text-save", "儲存...")
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                let text = save_text.to_string();
+                                let (text, job) = (save_text.clone(), job.clone());
                                 this.save_text(
                                     kind.title(),
-                                    &[("文字檔", &["txt"]), ("所有檔案", &["*"])],
-                                    move |_| text,
+                                    kind.filters(),
+                                    // Markdown 不加 BOM：有些工具會因此認不得第一行的標題。
+                                    move |path| match job {
+                                        Some(job) => job.text(Some(path)).into_bytes(),
+                                        None => with_bom(&text),
+                                    },
                                     window,
                                     cx,
                                 )
@@ -935,7 +1082,7 @@ impl MapView {
                         .child(Scrollbar::vertical(&down).mode(ScrollbarMode::Always))
                         .child(Scrollbar::horizontal(&t.across).mode(ScrollbarMode::Always))
                         .into_any_element(),
-                    copied(),
+                    Vec::new(),
                     vec![
                         copy("table-copy-csv", "複製(csv)", ','),
                         copy("table-copy-tab", "複製(tab)", '\t'),
@@ -948,7 +1095,7 @@ impl MapView {
                                         ("CSV (逗號分隔)", &["csv"]),
                                         ("文字檔 (Tab 字元分隔)", &["txt"]),
                                     ],
-                                    move |path| csv::join(&rows, table_delimiter(path)),
+                                    move |path| with_bom(&csv::join(&rows, table_delimiter(path))),
                                     window,
                                     cx,
                                 )
@@ -988,8 +1135,11 @@ impl MapView {
                     vec![
                         button("image-copy", "複製")
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                if let Err(msg) = image::copy_to_clipboard(&copy_png) {
-                                    this.alert("匯出圖片", &msg, window, cx, |_, _, _| {});
+                                match image::copy_to_clipboard(&copy_png) {
+                                    Ok(()) => this.show_notice(COPIED, cx),
+                                    Err(msg) => {
+                                        this.alert("匯出圖片", &msg, window, cx, |_, _, _| {})
+                                    }
                                 }
                             }))
                             .into_any_element(),
@@ -1005,7 +1155,15 @@ impl MapView {
             Overlay::Doc(d) => self.render_doc(d, cx),
         };
         // 文件要讀，視窗越大給越多空間；其他視窗維持固定大小。
-        let doc = matches!(overlay, Overlay::Doc(_));
+        let doc = matches!(
+            overlay,
+            Overlay::Doc(_)
+                | Overlay::Text {
+                    markdown: Some(_),
+                    ..
+                }
+        );
+        left.extend(self.render_notice());
         Some(
             div()
                 .absolute()

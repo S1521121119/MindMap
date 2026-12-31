@@ -26,6 +26,7 @@ pub enum Cmd {
     ExportText,
     ExportImage,
     ExportHtml,
+    ExportMarkdown,
     /// 匯出選取項目的樹狀圖，沒有選取時是整張圖（F3）。
     ExportTreeText,
     /// 只匯出選取的項目（右鍵選單）。
@@ -97,6 +98,7 @@ pub enum Export {
     Csv,
     Image,
     Html,
+    Markdown,
 }
 
 pub enum Entry {
@@ -396,6 +398,7 @@ impl OpenMenu {
                         item("大綱(&O) (.txt)...", "", true, Cmd::ExportOutline),
                         item("樹狀圖(&T) (.txt)...", "", true, Cmd::ExportText),
                         item("表格(&C) (.csv)...", "", true, Cmd::ExportCsv),
+                        item("Markdown(&M) (.md)...", "", true, Cmd::ExportMarkdown),
                         item("圖片(&I) (.png)...", "", true, Cmd::ExportImage),
                         item("網頁(&H) (.html)...", "", true, Cmd::ExportHtml),
                     ],
@@ -636,6 +639,12 @@ impl OpenMenu {
                             "",
                             true,
                             Cmd::ExportSelection(Export::Csv),
+                        ),
+                        item(
+                            "Markdown (.md)...",
+                            "",
+                            true,
+                            Cmd::ExportSelection(Export::Markdown),
                         ),
                         item(
                             "圖片 (.png)...",

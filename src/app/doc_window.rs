@@ -7,7 +7,7 @@ use gpui_kit::base::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::base::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::*;
 
-use super::files::{Overlay, always_scrollbar, dialog_button};
+use super::files::{Overlay, SAVED, always_scrollbar, dialog_button};
 use super::{MapView, html_export, paint};
 use crate::docs::{self, DocText};
 use crate::formats::html::markdown::is_local;
@@ -44,6 +44,27 @@ impl DocWindow {
 
 /// 標題、內容、左下與右下的按鈕。
 pub(super) type DialogParts = (String, AnyElement, Vec<AnyElement>, Vec<AnyElement>);
+
+/// 預覽中用方向鍵與翻頁鍵捲動；回傳 true 表示是這些鍵。
+pub(super) fn scroll_preview(list: &ListState, key: &str) -> bool {
+    let page = list.viewport_bounds().size.height * 0.9;
+    match key {
+        "up" => list.scroll_by(px(-60.)),
+        "down" => list.scroll_by(px(60.)),
+        "pageup" => list.scroll_by(-page),
+        "pagedown" => list.scroll_by(page),
+        _ => return false,
+    }
+    true
+}
+
+/// 文件與匯出 Markdown 共用的預覽外觀。
+pub(super) fn markdown_view(state: &Entity<TextViewState>) -> TextView {
+    let style = TextViewStyle::default()
+        .with_link(rgb(0x0563c1).into())
+        .with_selection(paint::color_a(paint::ACCENT, 0.35));
+    TextView::new(state).scrollable(true).style(style)
+}
 
 impl MapView {
     fn doc_window(&self) -> Option<&DocWindow> {
@@ -296,7 +317,7 @@ impl MapView {
         if self.map.docs.insert(uid) {
             self.relayout(window);
         }
-        cx.notify();
+        self.show_notice(SAVED, cx);
         true
     }
 
@@ -386,14 +407,10 @@ impl MapView {
             return false;
         };
         let list = preview.read(cx).list_state().clone();
-        let page = list.viewport_bounds().size.height * 0.9;
         match e.keystroke.key.as_str() {
             "space" if e.is_held => {}
             "space" => self.leave_doc(window, cx, |_, _, _| {}),
-            "up" => list.scroll_by(px(-60.)),
-            "down" => list.scroll_by(px(60.)),
-            "pageup" => list.scroll_by(-page),
-            "pagedown" => list.scroll_by(page),
+            key if scroll_preview(&list, key) => {}
             _ => return false,
         }
         cx.notify();
@@ -417,22 +434,15 @@ impl MapView {
         let body = match (&d.preview, &d.input) {
             (Some(state), _) => {
                 let dir = self.docs_dir();
-                let style = TextViewStyle::default()
-                    .with_link(rgb(0x0563c1).into())
-                    .with_selection(paint::color_a(paint::ACCENT, 0.35));
-                body.line_height(relative(1.6)).child(
-                    TextView::new(state)
-                        .scrollable(true)
-                        .style(style)
-                        .image_source(move |url| match &dir {
-                            Some(dir) if is_local(url) => {
-                                let path = url.split(['#', '?']).next().unwrap_or(url);
-                                let file = dir.join(html_export::percent_decode(path));
-                                Arc::<Path>::from(file).into()
-                            }
-                            _ => url.clone().into(),
-                        }),
-                )
+                body.line_height(relative(1.6))
+                    .child(markdown_view(state).image_source(move |url| match &dir {
+                        Some(dir) if is_local(url) => {
+                            let path = url.split(['#', '?']).next().unwrap_or(url);
+                            let file = dir.join(html_export::percent_decode(path));
+                            Arc::<Path>::from(file).into()
+                        }
+                        _ => url.clone().into(),
+                    }))
             }
             (None, Some(input)) => body
                 .font_family(super::FONT_FAMILY)
