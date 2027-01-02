@@ -353,7 +353,7 @@ impl OpenMenu {
                 item(
                     "貼上(&P)",
                     "Ctrl+V",
-                    view.has_clipboard_nodes(cx),
+                    view.can_paste(cx),
                     Cmd::Paste(PasteMode::After),
                 ),
                 item("刪除(&D)", "Del", has_target, Cmd::Delete),
@@ -570,7 +570,7 @@ impl OpenMenu {
                 .iter()
                 .any(|&n| tree.has_children(n));
             let has_doc = view.has_doc(t);
-            let clip = view.has_clipboard_nodes(cx) || map.cut.is_some();
+            let clip = view.can_paste(cx) || map.cut.is_some();
             let parent = tree.parent(t).unwrap_or(crate::tree::ROOT);
             let sib_ok = clip && !map.in_cut_subtree(parent);
             let child_ok = clip && !map.in_cut_subtree(t);

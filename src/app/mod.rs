@@ -26,7 +26,7 @@ use gpui_kit::base::input::{
 use gpui_kit::*;
 
 use crate::document::{Document, TreeEdited};
-use crate::formats::{csv, native, tree_text};
+use crate::formats::{csv, native, paste_text, tree_text};
 use crate::interaction::{AddHint, AddMark, AddSide, DropPoint, MindMap, Nav, PasteMode, PendingCut, Reorder};
 use crate::layout::{self, BoxKind, Rect};
 use crate::tree::{NodeId, ROOT, Subtree, TaskState, normalize_name};
@@ -1145,8 +1145,12 @@ impl MapView {
         }
     }
 
-    pub fn has_clipboard_nodes(&self, cx: &App) -> bool {
+    /// 剪貼簿有沒有東西可貼。純文字只看是不是空白，不在建選單時解析整份內容。
+    pub fn can_paste(&self, cx: &App) -> bool {
         self.clipboard_nodes(cx).is_some()
+            || self
+                .clipboard_text(cx)
+                .is_some_and(|t| !t.trim().is_empty())
     }
 
     fn paste(
@@ -1203,11 +1207,39 @@ impl MapView {
             return;
         }
         let Some((roots, src_dir)) = self.clipboard_nodes(cx) else {
+            self.paste_text(parent, position, window, cx);
             return;
         };
         if let Some((e, map)) = self.map.doc.paste(parent, position, &roots, None) {
             self.after_edit(Some(e), window, cx);
             self.copy_docs(src_dir.map(PathBuf::from), &map, window, cx);
+        }
+    }
+
+    /// 把剪貼簿的純文字解析成樹再貼上（§5.4）；略過的內容貼完才告知，不滿意可以復原。
+    fn paste_text(
+        &mut self,
+        parent: NodeId,
+        position: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(text) = self.clipboard_text(cx).filter(|t| !t.trim().is_empty()) else {
+            return;
+        };
+        let (tree, warnings) = paste_text::parse(&text);
+        let roots = tree.snapshots(tree.children(ROOT));
+        if let Some((e, _)) = self.map.doc.paste(parent, position, &roots, None) {
+            // 整棵展開：貼進來的文字要直接看得到全部內容。
+            self.map.expand_all(&e.nodes, true);
+            self.after_edit(Some(e), window, cx);
+        }
+        let mut message = warnings.joined();
+        if roots.is_empty() && message.is_empty() {
+            message = "沒有可貼上的節點。".into();
+        }
+        if !message.is_empty() {
+            self.alert("貼上", &message, window, cx, |_, _, _| {});
         }
     }
 

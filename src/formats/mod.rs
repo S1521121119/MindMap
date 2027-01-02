@@ -5,6 +5,7 @@ pub mod html;
 pub mod markdown;
 pub mod native;
 pub mod outline;
+pub mod paste_text;
 pub mod tree_text;
 
 /// 讀檔警告：相同文字只留第一則。
